@@ -1,0 +1,148 @@
+:root {
+  --savie-bg: #F8FAFC;
+  --savie-surface: #FFFFFF;
+  --savie-paper: #F4EFE6;
+  --savie-ink: #0F172A;
+  --savie-muted: #475569;
+  --savie-border: rgba(15, 23, 42, 0.1);
+  --savie-blue: #1D4ED8;
+  --savie-blue-soft: #EFF6FF;
+  --savie-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --savie-serif: "Fraunces", "Lora", Georgia, serif;
+  --savie-lora: "Lora", Georgia, serif;
+  color-scheme: light;
+}
+
+html.theme-paper {
+  --savie-bg: #F5F1E8;
+  --savie-surface: #FBF8F1;
+  --savie-paper: #EFE7D6;
+  --savie-ink: #1C1917;
+  --savie-muted: #57534E;
+  --savie-border: rgba(28, 25, 23, 0.12);
+  --savie-blue: #1D4ED8;
+}
+
+html.theme-dark {
+  color-scheme: dark;
+  --savie-bg: #0B1120;
+  --savie-surface: #111827;
+  --savie-paper: #172033;
+  --savie-ink: #F1F5F9;
+  --savie-muted: #94A3B8;
+  --savie-border: rgba(241, 245, 249, 0.12);
+  --savie-blue: #3B82F6;
+  --savie-blue-soft: rgba(59, 130, 246, 0.15);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+  background-color: var(--savie-bg);
+  color: var(--savie-ink);
+  font-family: var(--savie-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-savie-serif {
+  font-family: var(--savie-serif);
+}
+
+.font-savie-lora {
+  font-family: var(--savie-lora);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--savie-blue);
+  outline-offset: 2px;
+}
+
+/* SAVIE 3D Open-Book Reader Page Flip & Spine */
+.savie-reader-perspective {
+  perspective: 2200px;
+}
+
+.savie-book-shell {
+  transform-style: preserve-3d;
+  transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.savie-cover-leaf {
+  transform-origin: left center;
+  transform-style: preserve-3d;
+  transition: transform 0.72s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.savie-flip-leaf {
+  transform-style: preserve-3d;
+  backface-visibility: hidden;
+  will-change: transform;
+}
+
+@keyframes savieFlipForward {
+  0% {
+    transform: rotateY(0deg);
+    box-shadow: -8px 0 24px rgba(15, 23, 42, 0.18);
+  }
+  50% {
+    transform: rotateY(-92deg);
+    box-shadow: -22px 0 42px rgba(15, 23, 42, 0.28);
+  }
+  100% {
+    transform: rotateY(-180deg);
+    box-shadow: 0 0 0 rgba(15, 23, 42, 0);
+  }
+}
+
+@keyframes savieFlipBackward {
+  0% {
+    transform: rotateY(0deg);
+    box-shadow: 8px 0 24px rgba(15, 23, 42, 0.18);
+  }
+  50% {
+    transform: rotateY(92deg);
+    box-shadow: 22px 0 42px rgba(15, 23, 42, 0.28);
+  }
+  100% {
+    transform: rotateY(180deg);
+    box-shadow: 0 0 0 rgba(15, 23, 42, 0);
+  }
+}
+
+.savie-anim-flip-next {
+  transform-origin: left center;
+  animation: savieFlipForward 0.52s cubic-bezier(0.25, 0.85, 0.28, 1) forwards;
+}
+
+.savie-anim-flip-prev {
+  transform-origin: right center;
+  animation: savieFlipBackward 0.52s cubic-bezier(0.25, 0.85, 0.28, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .savie-book-shell,
+  .savie-cover-leaf,
+  .savie-anim-flip-next,
+  .savie-anim-flip-prev {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+html.savie-reduced-motion .savie-book-shell,
+html.savie-reduced-motion .savie-cover-leaf,
+html.savie-reduced-motion .savie-anim-flip-next,
+html.savie-reduced-motion .savie-anim-flip-prev {
+  animation: none !important;
+  transition: none !important;
+}

@@ -1,12 +1,10 @@
-import type { Book, MusicTrack } from '../types/book';
+import type { Book } from '../types/book';
 
-export const KHOAKHOA_AVATAR = '/src/assets/images/khoakhoa_avatar_1797426158928.jpg';
-
-const COVER_MAT_BIEC = '/src/assets/images/cover_mat_biec_1797426159498.jpg';
-const COVER_TUOI_THO = '/src/assets/images/cover_tuoi_tho_1797426162127.jpg';
-const COVER_HOANG_TU_BE = '/src/assets/images/cover_hoang_tu_be_1797426161050.jpg';
-const COVER_RUNG_NA_UY = '/src/assets/images/cover_rung_na_uy_1797426162133.jpg';
-const COVER_DE_MEN = '/src/assets/images/cover_de_men_1797426163335.jpg';
+import COVER_MAT_BIEC from '../assets/images/cover_mat_biec_1797426159498.jpg';
+import COVER_TUOI_THO from '../assets/images/cover_tuoi_tho_1797426162127.jpg';
+import COVER_HOANG_TU_BE from '../assets/images/cover_hoang_tu_be_1797426161050.jpg';
+import COVER_RUNG_NA_UY from '../assets/images/cover_rung_na_uy_1797426162133.jpg';
+import COVER_DE_MEN from '../assets/images/cover_de_men_1797426163335.jpg';
 
 export const TAB_GROUPS = [
   { id: 0 as const, label: 'Tất cả' },
@@ -15,33 +13,6 @@ export const TAB_GROUPS = [
   { id: 3 as const, label: 'Văn học nước ngoài' },
   { id: 4 as const, label: 'Truyện tranh' },
   { id: 5 as const, label: 'Sách của bạn' },
-];
-
-export const BUILTIN_TRACKS: MusicTrack[] = [
-  {
-    id: 'piano-adeline',
-    title: 'Ballade pour Adeline (Ambient)',
-    artist: 'Richard Clayderman · Piano Kệ Sách',
-    duration: '03:20',
-    kind: 'builtin',
-    presetIndex: 0,
-  },
-  {
-    id: 'piano-mariage',
-    title: 'Mariage d’Amour (Lo-fi Piano)',
-    artist: 'Tuyển tập Piano Thư Giãn',
-    duration: '03:45',
-    kind: 'builtin',
-    presetIndex: 1,
-  },
-  {
-    id: 'piano-rain',
-    title: 'Mưa Chiều Trên Đồi Sim',
-    artist: 'Nhạc Không Lời Đọc Sách',
-    duration: '04:10',
-    kind: 'builtin',
-    presetIndex: 2,
-  },
 ];
 
 function makeLiteraryChapters(
@@ -57,8 +28,8 @@ function makeLiteraryChapters(
       content: [
         `${title} (${year}) là một tác phẩm tiêu biểu của ${author}.`,
         synopsis,
-        'Bản đọc trên Khoaverse được trình bày theo bố cục trang sách giấy truyền thống, hỗ trợ lật trang 3D trên máy tính và vuốt ngang mượt mà trên điện thoại.',
-        'Bạn có thể điều chỉnh cỡ chữ, chuyển chế độ đèn đọc sách ban đêm, đánh dấu trang hoặc tô sáng những câu văn yêu thích.',
+        'Bản đọc mẫu trên SAVIE được trình bày theo bố cục sách mở 3D, hỗ trợ lật trang tự nhiên trên máy tính và kéo vuốt mượt mà trên điện thoại.',
+        'Bạn có thể tùy chỉnh không gian nền, màu giấy, cỡ chữ, kiểu chữ, khoảng cách dòng, đánh dấu trang hoặc tô sáng những câu văn yêu thích.',
       ],
     },
     ...sections.map((s) => ({
