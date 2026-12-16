@@ -1,0 +1,6 @@
+{
+  "name": "Khoaverse",
+  "description": "Thư viện kệ sách 3D tương tác, đọc sách lật trang, nghe sách nói và quản lý tủ sách PDF cá nhân trên điện thoại và PC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
