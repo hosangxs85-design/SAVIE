@@ -1,7 +1,17 @@
-import React, { useState } from 'react';
-import { ArrowLeft, AlertTriangle, CheckCircle2, KeyRound, Mail, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  AtSign,
+  CheckCircle2,
+  KeyRound,
+  Mail,
+  ShieldCheck,
+} from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
+import { normalizeUsername, validateUsername } from '../../lib/identity';
+import { supabaseConfigError } from '../../lib/supabase';
 import {
   resendVerificationEmail,
   sendPasswordResetEmail,
@@ -9,6 +19,7 @@ import {
   signUpWithEmail,
   updateAccountPassword,
 } from '../../services/authService';
+import { checkUsernameAvailable } from '../../services/profileService';
 import { SocialAuthButtons } from './SocialAuthButtons';
 
 type AuthMode = 'signin' | 'signup' | 'forgot' | 'recovery';
@@ -30,6 +41,11 @@ export const AuthView: React.FC<AuthViewProps> = ({ onSuccess, onBackToLibrary }
   const { showToast } = useToast();
 
   const [mode, setMode] = useState<AuthMode>(recoveryMode ? 'recovery' : 'signin');
+  const [username, setUsername] = useState('');
+  const [usernameHint, setUsernameHint] = useState<{
+    status: 'idle' | 'checking' | 'ok' | 'error';
+    text: string;
+  }>({ status: 'idle', text: '' });
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -43,6 +59,37 @@ export const AuthView: React.FC<AuthViewProps> = ({ onSuccess, onBackToLibrary }
 
   const activeMode: AuthMode = recoveryMode ? 'recovery' : mode;
 
+  // Debounced live username availability check during sign up
+  useEffect(() => {
+    if (activeMode !== 'signup') return;
+    const trimmed = username.trim();
+    if (!trimmed) {
+      setUsernameHint({ status: 'idle', text: '' });
+      return;
+    }
+    const localCheck = validateUsername(trimmed);
+    if (!localCheck.valid) {
+      setUsernameHint({ status: 'error', text: localCheck.error || 'Username chưa hợp lệ.' });
+      return;
+    }
+    setUsernameHint({ status: 'checking', text: 'Đang kiểm tra…' });
+    const timer = window.setTimeout(() => {
+      void checkUsernameAvailable(trimmed).then((res) => {
+        if (!res.valid) {
+          setUsernameHint({ status: 'error', text: res.message || 'Username không hợp lệ.' });
+        } else if (!res.available) {
+          setUsernameHint({
+            status: 'error',
+            text: res.message || `@${res.normalized} đã được sử dụng.`,
+          });
+        } else {
+          setUsernameHint({ status: 'ok', text: `@${res.normalized} khả dụng` });
+        }
+      });
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [activeMode, username]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
@@ -51,7 +98,8 @@ export const AuthView: React.FC<AuthViewProps> = ({ onSuccess, onBackToLibrary }
 
     if (!isConfigured) {
       setErrorMsg(
-        'Máy chủ Supabase chưa được cấu hình (thiếu VITE_SUPABASE_URL hoặc VITE_SUPABASE_ANON_KEY).'
+        supabaseConfigError ||
+          'Máy chủ Supabase chưa được cấu hình (thiếu VITE_SUPABASE_URL hoặc VITE_SUPABASE_ANON_KEY).'
       );
       return;
     }
@@ -63,6 +111,10 @@ export const AuthView: React.FC<AuthViewProps> = ({ onSuccess, onBackToLibrary }
         showToast('Đăng nhập SAVIE thành công.', 'success');
         onSuccess();
       } else if (activeMode === 'signup') {
+        const uCheck = validateUsername(username);
+        if (!uCheck.valid) {
+          throw new Error(uCheck.error || 'Tên người dùng (@username) không hợp lệ.');
+        }
         if (displayName.trim().length < 2) {
           throw new Error('Tên hiển thị cần tối thiểu 2 ký tự.');
         }
@@ -72,7 +124,12 @@ export const AuthView: React.FC<AuthViewProps> = ({ onSuccess, onBackToLibrary }
         if (password !== confirmPassword) {
           throw new Error('Mật khẩu xác nhận chưa trùng khớp.');
         }
-        const res = await signUpWithEmail({ email, password, displayName });
+        const res = await signUpWithEmail({
+          email,
+          password,
+          displayName,
+          username: uCheck.normalized,
+        });
         if (res.needsEmailVerification) {
           setUnverifiedEmail(email.trim());
           setInfoMsg(
@@ -128,7 +185,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onSuccess, onBackToLibrary }
   };
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] pb-20 md:pb-12 px-4 py-8 md:py-12 flex items-start md:items-center justify-center bg-[var(--savie-bg)]">
+    <div className="min-h-[calc(100vh-4rem)] pb-24 md:pb-12 px-4 py-8 md:py-12 flex items-start md:items-center justify-center bg-[var(--savie-bg)]">
       <div className="w-full max-w-md bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm p-6 md:p-8">
         <div className="flex items-center justify-between gap-3 mb-6">
           <button
@@ -157,7 +214,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onSuccess, onBackToLibrary }
           {activeMode === 'signin'
             ? 'Đồng bộ tiến độ đọc, tủ sách PDF/EPUB riêng tư và tùy biến không gian đọc của bạn.'
             : activeMode === 'signup'
-              ? 'Lưu trữ an toàn sách cá nhân và trạng thái đọc trên mọi thiết bị.'
+              ? 'Chọn tên người dùng (@username) duy nhất và tên hiển thị thống nhất trên toàn SAVIE.'
               : activeMode === 'forgot'
                 ? 'Nhập email tài khoản để nhận liên kết đặt lại mật khẩu từ Supabase Auth.'
                 : 'Nhập mật khẩu mới cho tài khoản SAVIE của bạn.'}
@@ -167,12 +224,15 @@ export const AuthView: React.FC<AuthViewProps> = ({ onSuccess, onBackToLibrary }
           <div className="mb-5 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs leading-relaxed flex gap-2.5">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
             <div>
-              <p className="font-semibold mb-1">Chưa cấu hình biến môi trường Supabase</p>
+              <p className="font-semibold mb-1">
+                {supabaseConfigError ? 'Cấu hình Supabase chưa hợp lệ' : 'Chưa cấu hình biến môi trường Supabase'}
+              </p>
               <p>
-                Nhà phát triển cần thiết lập <code>VITE_SUPABASE_URL</code> và{' '}
-                <code>VITE_SUPABASE_ANON_KEY</code> (xem <code>.env.example</code>) để kích hoạt
-                đăng ký, đăng nhập Email/Google/Facebook và đồng bộ đám mây. Bạn vẫn có thể đọc
-                thư viện mẫu và tải sách cá nhân lưu cục bộ ngay bây giờ.
+                {supabaseConfigError ? `${supabaseConfigError} ` : ''}
+                Nhà phát triển cần thiết lập <code>VITE_SUPABASE_URL</code> (dạng{' '}
+                <code>https://...supabase.co</code>) và <code>VITE_SUPABASE_ANON_KEY</code> công khai
+                (tuyệt đối không dùng <code>sb_secret_*</code>). Bạn vẫn có thể đọc thư viện mẫu và tải
+                sách cá nhân lưu cục bộ ngay bây giờ.
               </p>
             </div>
           </div>
@@ -214,23 +274,59 @@ export const AuthView: React.FC<AuthViewProps> = ({ onSuccess, onBackToLibrary }
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
           {activeMode === 'signup' && (
-            <div>
-              <label
-                htmlFor="auth-display-name"
-                className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
-              >
-                Tên hiển thị
-              </label>
-              <input
-                id="auth-display-name"
-                type="text"
-                required
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                placeholder="Ví dụ: Minh Khôi"
-                className="w-full h-11 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
-              />
-            </div>
+            <>
+              <div>
+                <label
+                  htmlFor="auth-username"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                >
+                  Tên người dùng duy nhất (@username)
+                </label>
+                <div className="relative">
+                  <AtSign className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+                  <input
+                    id="auth-username"
+                    type="text"
+                    required
+                    value={username}
+                    onChange={(e) => setUsername(normalizeUsername(e.target.value))}
+                    placeholder="minhkhoi.doc"
+                    className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+                  />
+                </div>
+                {usernameHint.text && (
+                  <p
+                    className={`mt-1 text-[11px] ${
+                      usernameHint.status === 'error'
+                        ? 'text-red-600 dark:text-red-400'
+                        : usernameHint.status === 'ok'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-500'
+                    }`}
+                  >
+                    {usernameHint.text}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="auth-display-name"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                >
+                  Tên hiển thị
+                </label>
+                <input
+                  id="auth-display-name"
+                  type="text"
+                  required
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="Ví dụ: Minh Khôi"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+                />
+              </div>
+            </>
           )}
 
           {activeMode !== 'recovery' && (

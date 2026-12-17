@@ -1,22 +1,34 @@
-# TEST REPORT — SAVIE V2.0
+# TEST REPORT — SAVIE Real Bibliographic Data, Covers & Full-Text Upgrade (V2.3)
 
-Ngày kiểm tra: 2026-12-16
+## 1. Tổng hợp kết quả kiểm thử tự động đã chạy thực tế
 
----
-
-## 1. Kết quả kiểm tra tự động đã chạy thực tế
-
-| Hạng mục kiểm tra | Công cụ / Lệnh | Kết quả | Chi tiết |
-|---|---|---|---|
-| **TypeScript Static Check** | `npm run lint` (`tsc --noEmit`) | ✅ Đạt (0 lỗi) | Phát hiện và đã sửa lỗi `PDFDocumentProxy.destroy` (chuyển sang `loadingTask.destroy()`) và type narrowing trong `personalBookService.ts`. |
-| **Production Bundle Build** | `vite build` (`compile_applet`) | ✅ Đạt | Đóng gói sạch toàn bộ mã React 19, Three.js, pdfjs-dist worker, JSZip, DOMPurify và 5 ảnh bìa ES import. |
-| **Kiểm tra lỗ hổng gói** | `bun audit` | ✅ Đạt (0 vulnerabilities) | Đã quét 300 gói phụ thuộc sau khi cài Three.js, Supabase SDK và DOMPurify. |
-| **Kiểm thử logic thuần TS** | `npx tsx -e ...` | ✅ Đạt (`ALL_PURE_TS_ASSERTIONS_PASSED`) | Xác nhận `normalizeVietnamese`, `formatFileSize`, `formatShortDateVi`, `isSafeHttpUrl` (chặn `javascript:`), và `mapSupabaseError`. |
-| **Dev Server HTTP** | `curl -sS -i http://127.0.0.1:3000` | ✅ HTTP 200 OK | Xác nhận máy chủ Vite phục vụ HTML tiếng Việt, meta SAVIE và font Google (`Fraunces`, `Lora`, `Plus Jakarta Sans`). |
+| Hạng mục kiểm tra | Lệnh / Công cụ | Kết quả | Chi tiết |
+| --- | --- | --- | --- |
+| Kiểm thử dữ liệu sách thật & API trực tiếp | `npx tsx scripts/verify_savie_real_books.ts` | **PASS (5/5)** | Kiểm toán danh mục không còn ảnh AI/chương giả, chuyển đổi Work/Edition, đối chiếu ISBN/metadata, parser HTML/TXT & kiểm thử HTTP trực tiếp `/api/health`, `/api/books/search`, `/api/books/editions`, `/api/books/gutenberg/search`, `/api/books/gutenberg/import`, `/api/books/cover-proxy`. |
+| Kiểm thử hệ thống 3 chế độ hiển thị | `npx tsx scripts/verify_savie_3mode.ts` | **PASS (6/6)** | Quy tắc PC vs Mobile, metadata trung thực, tìm kiếm không dấu/ngẫu nhiên, Yêu thích độc lập, backward compatibility, migration `0003`. |
+| Kiểm thử bảo mật & định danh V2.1 | `npx tsx scripts/verify_savie_v2_1.ts` | **PASS (10/10)** | `@username`, lọc URL an toàn, magic bytes PDF/EPUB, RLS & bucket privacy, cô lập dữ liệu tài khoản. |
+| Kiểm thử khởi chạy Production (`node server.ts`) | `NODE_ENV=production node server.ts` | **PASS (HTTP 200)** | Khởi chạy trực tiếp bằng Node 22 strip-types, `/api/health` trả `200 {"ok":true}`. |
+| Kiểm tra kiểu TypeScript (`npm run lint`) | `tsc --noEmit` | **PASS (0 lỗi)** | Kiểm tra toàn bộ mã nguồn frontend & server. |
+| Đóng gói Production (`npm run build`) | `vite build` | **PASS** | Đóng gói `dist/` thành công. |
 
 ---
 
-## 2. Giới hạn môi trường kiểm thử & Hạng mục cần xác minh trên trình duyệt thật
+## 2. Chi tiết kiểm thử Real Books & Legal Content (`scripts/verify_savie_real_books.ts`)
 
-- **Trình duyệt Headless (Chromium / Playwright)**: Môi trường container hiện tại không có sẵn `chromium` hoặc `playwright`, vì vậy thao tác WebGL trực quan (`LibraryShelf3D`, `BookDetailStudio`), kéo lật trang cảm ứng và render PDF canvas chưa được chạy tự động qua headless browser. Đã cài đặt guard `detectWebGLProfile()` và Software WebGL `fenceSync` để tương thích cả GPU phần cứng và trình duyệt dùng Software WebGL.
-- **Tài khoản Supabase & OAuth (Google / Facebook)**: Chưa có tệp `.env` chứa `VITE_SUPABASE_URL` và `VITE_SUPABASE_ANON_KEY` trong workspace, do đó luồng đăng nhập thật, đặt lại mật khẩu qua email và tải lên `private-personal-books` trên đám mây chưa được kiểm thử trực tiếp với máy chủ Supabase thật. Khi chưa cấu hình, hệ thống hiển thị thông báo rõ ràng và lưu sách cá nhân/tiến độ cục bộ qua IndexedDB & `localStorage`.
+1. **Audited catalog works (0 AI covers, 0 fake chapters)** — **PASS**: Xác nhận 16 tác phẩm trong `src/data/books.ts` không import thư mục ảnh AI; tác phẩm thiếu bìa giữ `coverStatus: 'unverified'`; tác phẩm bảo hộ bản quyền có `canRead: false` và `chapters.length === 0`.
+2. **Work vs Edition separation & switching** — **PASS**: Chuyển đổi qua lại giữa các ấn bản của cùng một Work cập nhật chính xác `publisher`, `isbn13`, `dimensions`, `frontCoverUrl` thông qua `/api/books/cover-proxy`.
+3. **Bibliographic matcher & ISBN validation** — **PASS**: Kiểm tra checksum ISBN-10/ISBN-13 hợp lệ, chấm điểm chấp nhận ấn bản khớp và loại bỏ ấn bản lệch tên sách/tác giả.
+4. **Legal HTML & TXT chapter parser** — **PASS**: Cắt bỏ chính xác header/footer boilerplate của Project Gutenberg; bóc tách phân cấp `Part`, `Chapter`, `Subsection`, `Paragraphs` và `Footnotes`.
+5. **Live Express API verification** — **PASS**:
+   - `/api/books/search?title=The+Secret+Garden&author=Frances+Hodgson+Burnett` → HTTP 200, trả kết quả thật từ Open Library / Google Books.
+   - `/api/books/editions?workKey=/works/OL69612W` → HTTP 200, trả danh sách ấn bản thật.
+   - `/api/books/gutenberg/import` (`gutenbergId: 11`) → HTTP 200 (`Alice's Adventures in Wonderland`, 13 chương, >20.000 từ thật, `strippedBoilerplate: true`).
+   - `/api/books/cover-proxy` → HTTP 200 với bìa Open Library hợp lệ và chặn HTTP 400 đối với URL nội bộ `http://127.0.0.1:3000`.
+
+---
+
+## 3. Lưu ý môi trường & Cấu hình tùy chọn
+
+- **Google Books API Key (`GOOGLE_BOOKS_API_KEY`)**: Môi trường hoạt động cả khi chưa đặt key (truy vấn công khai kèm Open Library fallback), nhưng nên cấu hình biến môi trường server `GOOGLE_BOOKS_API_KEY` trong sản xuất để tăng hạn mức truy vấn Google Books API.
+- **Supabase Live Migrations**: Khi kết nối project Supabase thực, chạy lần lượt các file trong `supabase/migrations/0001...` → `0004...` để bật đồng bộ `works`, `book_editions`, `book_chapters` trên đám mây.
+- **Kiểm thử trình duyệt WebGL trực quan**: Tương tác chuột trực tiếp trên Three.js (`LibraryShelf3D`, `Showcase3DView`, lật trang `SavieReader3D`) nên được kiểm tra thêm trên trình duyệt desktop/mobile thật do container không cài Chromium headless.

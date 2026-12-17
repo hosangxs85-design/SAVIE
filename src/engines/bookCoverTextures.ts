@@ -12,6 +12,7 @@ export interface BookTextureSet {
 }
 
 const bumpCache = new Map<CoverMaterialType, THREE.CanvasTexture>();
+const paperEdgeCache = new Map<string, THREE.CanvasTexture>();
 
 function wrapCanvasText(
   ctx: CanvasRenderingContext2D,
@@ -211,56 +212,58 @@ function drawEditorialFrontCover(canvas: HTMLCanvasElement, book: SavieBook) {
   ctx.fillRect(0, 0, w, h);
 
   // Spine crease shadow on left
-  const crease = ctx.createLinearGradient(0, 0, 28, 0);
-  crease.addColorStop(0, 'rgba(0,0,0,0.26)');
+  const crease = ctx.createLinearGradient(0, 0, 34, 0);
+  crease.addColorStop(0, 'rgba(0,0,0,0.28)');
   crease.addColorStop(0.55, 'rgba(255,255,255,0.1)');
   crease.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = crease;
-  ctx.fillRect(0, 0, 28, h);
+  ctx.fillRect(0, 0, 34, h);
 
   // Inner inset frame
   ctx.strokeStyle = secondary;
   ctx.globalAlpha = 0.36;
-  ctx.lineWidth = 2;
-  ctx.strokeRect(34, 34, w - 68, h - 68);
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(48, 48, w - 96, h - 96);
   ctx.globalAlpha = 1;
 
   // Genre label top
   ctx.fillStyle = secondary;
   ctx.globalAlpha = 0.78;
-  ctx.font = '600 18px "Plus Jakarta Sans", sans-serif';
+  ctx.font = '600 22px "Plus Jakarta Sans", sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText(book.genre.toUpperCase(), w / 2, 82);
+  ctx.fillText((book.genre || 'SAVIE').toUpperCase(), w / 2, 110);
   ctx.globalAlpha = 1;
 
   // Center motif
-  drawMotif(ctx, book.motif, w / 2, h * 0.44, 175, secondary);
+  drawMotif(ctx, book.motif, w / 2, h * 0.43, 240, secondary);
 
   // Title
   ctx.fillStyle = secondary;
-  ctx.font = '600 44px "Fraunces", Georgia, serif';
-  const titleLines = wrapCanvasText(ctx, book.title, w - 96, 4);
-  const startY = h * 0.58 - ((titleLines.length - 1) * 52) / 2;
+  ctx.font = '600 58px "Fraunces", Georgia, serif';
+  const titleLines = wrapCanvasText(ctx, book.title, w - 140, 4);
+  const startY = h * 0.58 - ((titleLines.length - 1) * 68) / 2;
   titleLines.forEach((line, idx) => {
-    ctx.fillText(line, w / 2, startY + idx * 54);
+    ctx.fillText(line, w / 2, startY + idx * 70);
   });
 
   // Author
-  ctx.globalAlpha = 0.88;
-  ctx.font = '500 22px "Plus Jakarta Sans", sans-serif';
-  const authorLines = wrapCanvasText(ctx, book.author, w - 100, 2);
+  ctx.globalAlpha = 0.9;
+  ctx.font = '500 28px "Plus Jakarta Sans", sans-serif';
+  const authorLines = wrapCanvasText(ctx, book.author, w - 140, 2);
   authorLines.forEach((line, idx) => {
-    ctx.fillText(line, w / 2, h - 118 + idx * 28);
+    ctx.fillText(line, w / 2, h - 175 + idx * 36);
   });
 
-  // SAVIE subtle edition mark
-  ctx.globalAlpha = 0.55;
-  ctx.font = '600 14px "Plus Jakarta Sans", sans-serif';
-  ctx.fillText(
-    book.origin === 'personal_private' ? 'SAVIE · TÀI LIỆU CÁ NHÂN' : `SAVIE · ${book.publishedYear}`,
-    w / 2,
-    h - 56
-  );
+  // Honest cover status mark
+  ctx.globalAlpha = 0.68;
+  ctx.font = '600 18px "Plus Jakarta Sans", sans-serif';
+  const bottomLabel =
+    book.origin === 'personal_private'
+      ? 'SAVIE · TÀI LIỆU CÁ NHÂN'
+      : book.frontCoverUrl
+        ? `SAVIE · ${book.publishedYear || 'ĐANG TẢI BÌA'}`
+        : 'CHƯA CÓ BÌA XÁC THỰC · SAVIE';
+  ctx.fillText(bottomLabel, w / 2, h - 82);
   ctx.globalAlpha = 1;
 }
 
@@ -274,65 +277,76 @@ function drawBackCover(canvas: HTMLCanvasElement, book: SavieBook) {
   ctx.fillStyle = primary;
   ctx.fillRect(0, 0, w, h);
 
-  const shade = ctx.createLinearGradient(w - 28, 0, w, 0);
+  const shade = ctx.createLinearGradient(w - 36, 0, w, 0);
   shade.addColorStop(0, 'rgba(0,0,0,0)');
   shade.addColorStop(1, 'rgba(0,0,0,0.22)');
   ctx.fillStyle = shade;
-  ctx.fillRect(w - 28, 0, 28, h);
+  ctx.fillRect(w - 36, 0, 36, h);
 
   ctx.strokeStyle = secondary;
   ctx.globalAlpha = 0.28;
-  ctx.lineWidth = 2;
-  ctx.strokeRect(36, 36, w - 72, h - 72);
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(48, 48, w - 96, h - 96);
   ctx.globalAlpha = 1;
 
   // Title header
   ctx.fillStyle = secondary;
   ctx.textAlign = 'left';
-  ctx.font = '600 28px "Fraunces", Georgia, serif';
-  const tLines = wrapCanvasText(ctx, book.title, w - 112, 2);
-  tLines.forEach((l, i) => ctx.fillText(l, 56, 98 + i * 34));
+  ctx.font = '600 36px "Fraunces", Georgia, serif';
+  const tLines = wrapCanvasText(ctx, book.title, w - 150, 2);
+  tLines.forEach((l, i) => ctx.fillText(l, 76, 134 + i * 44));
 
   ctx.globalAlpha = 0.78;
-  ctx.font = '500 18px "Plus Jakarta Sans", sans-serif';
-  ctx.fillText(`${book.author} · ${book.genre}`, 56, 174);
+  ctx.font = '500 24px "Plus Jakarta Sans", sans-serif';
+  ctx.fillText(`${book.author} · ${book.genre}`, 76, 240);
 
   // Divider
   ctx.globalAlpha = 0.3;
-  ctx.fillRect(56, 196, 96, 2);
+  ctx.fillRect(76, 268, 128, 3);
   ctx.globalAlpha = 0.9;
 
   // Synopsis body
-  ctx.font = '400 20px "Lora", Georgia, serif';
+  ctx.font = '400 26px "Lora", Georgia, serif';
   const synLines = wrapCanvasText(
     ctx,
-    book.description || 'Tác phẩm trong không gian đọc sách 3D SAVIE.',
-    w - 112,
+    book.description || 'Thông tin thư mục ấn bản trên hệ thống thư viện SAVIE.',
+    w - 152,
     10
   );
-  synLines.forEach((l, i) => ctx.fillText(l, 56, 242 + i * 31));
+  synLines.forEach((l, i) => ctx.fillText(l, 76, 330 + i * 40));
 
   // Metadata footer & provenance honesty mark
-  ctx.globalAlpha = 0.72;
-  ctx.font = '500 15px "Plus Jakarta Sans", sans-serif';
-  ctx.fillText(`Nhà xuất bản / Nguồn: ${book.publisher}`, 56, h - 134);
-  ctx.fillText(`Ngôn ngữ: ${book.language} · Năm: ${book.publishedYear}`, 56, h - 108);
-  ctx.globalAlpha = 0.56;
-  ctx.font = '500 13px "Plus Jakarta Sans", sans-serif';
+  ctx.globalAlpha = 0.76;
+  ctx.font = '500 20px "Plus Jakarta Sans", sans-serif';
   ctx.fillText(
-    book.backGenerated ? 'Bìa sau phụ trợ tạo bởi SAVIE' : 'Bìa sau chính thức',
-    56,
-    h - 62
+    `NXB / Nguồn: ${book.publisher || 'Chưa xác minh'}`,
+    76,
+    h - 190
+  );
+  const isbnText = book.isbn13 || book.isbn10;
+  ctx.fillText(
+    `Ngôn ngữ: ${book.language || '—'} · Năm: ${book.publishedYear || '—'}${isbnText ? ` · ISBN: ${isbnText}` : ''}`,
+    76,
+    h - 152
+  );
+  ctx.globalAlpha = 0.6;
+  ctx.font = '500 17px "Plus Jakarta Sans", sans-serif';
+  ctx.fillText(
+    book.backGenerated ? 'Bìa sau thư mục dựng bởi SAVIE' : 'Bìa sau ấn bản xác thực',
+    76,
+    h - 86
   );
 
-  // Small archival barcode block
-  ctx.globalAlpha = 0.85;
-  ctx.fillStyle = secondary;
-  ctx.fillRect(w - 156, h - 112, 98, 54);
-  ctx.fillStyle = primary;
-  for (let x = w - 148; x < w - 66; x += 5) {
-    const bw = x % 10 === 0 ? 3 : 1.5;
-    ctx.fillRect(x, h - 104, bw, 38);
+  // Small archival barcode block only when verified ISBN exists
+  if (isbnText) {
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = secondary;
+    ctx.fillRect(w - 220, h - 154, 140, 74);
+    ctx.fillStyle = primary;
+    for (let x = w - 210; x < w - 90; x += 6) {
+      const bw = x % 12 === 0 ? 4 : 2;
+      ctx.fillRect(x, h - 144, bw, 54);
+    }
   }
   ctx.globalAlpha = 1;
 }
@@ -359,10 +373,10 @@ function drawSpine(canvas: HTMLCanvasElement, book: SavieBook) {
   // Decorative binding bands top & bottom
   ctx.fillStyle = secondary;
   ctx.globalAlpha = 0.42;
-  ctx.fillRect(8, 36, w - 16, 3);
-  ctx.fillRect(8, 44, w - 16, 1.5);
-  ctx.fillRect(8, h - 46, w - 16, 1.5);
-  ctx.fillRect(8, h - 38, w - 16, 3);
+  ctx.fillRect(10, 48, w - 20, 4);
+  ctx.fillRect(10, 60, w - 20, 2);
+  ctx.fillRect(10, h - 62, w - 20, 2);
+  ctx.fillRect(10, h - 50, w - 20, 4);
 
   // Rotated spine title + author
   ctx.save();
@@ -373,29 +387,38 @@ function drawSpine(canvas: HTMLCanvasElement, book: SavieBook) {
   ctx.fillStyle = secondary;
   ctx.globalAlpha = 0.95;
 
-  const fontSize = Math.max(20, Math.min(34, Math.round(w * 0.28)));
+  const fontSize = Math.max(24, Math.min(40, Math.round(w * 0.28)));
   ctx.font = `600 ${fontSize}px "Fraunces", Georgia, serif`;
   const titleText =
     book.title.length > 34 ? `${book.title.slice(0, 32).trim()}…` : book.title;
-  ctx.fillText(titleText, 24, -4);
+  ctx.fillText(titleText, 30, -5);
 
   ctx.globalAlpha = 0.72;
-  ctx.font = `500 ${Math.max(13, Math.round(fontSize * 0.56))}px "Plus Jakarta Sans", sans-serif`;
+  ctx.font = `500 ${Math.max(16, Math.round(fontSize * 0.56))}px "Plus Jakarta Sans", sans-serif`;
   const shortAuthor =
     book.author.length > 22 ? `${book.author.slice(0, 20).trim()}…` : book.author;
-  ctx.fillText(shortAuthor, -h * 0.31, 4);
+  ctx.fillText(shortAuthor, -h * 0.31, 5);
   ctx.restore();
 
   // Year mark near bottom of spine
   ctx.globalAlpha = 0.65;
   ctx.fillStyle = secondary;
   ctx.textAlign = 'center';
-  ctx.font = '600 14px "Plus Jakarta Sans", sans-serif';
-  ctx.fillText(book.publishedYear.slice(0, 4), w / 2, h - 62);
+  ctx.font = '600 18px "Plus Jakarta Sans", sans-serif';
+  ctx.fillText((book.publishedYear || '').slice(0, 4), w / 2, h - 84);
   ctx.globalAlpha = 1;
 }
 
-function drawPaperEdges(baseColor: string, verticalStriations: boolean): THREE.CanvasTexture {
+function drawPaperEdges(
+  baseColor: string,
+  verticalStriations: boolean,
+  maxAnisotropy = 4
+): THREE.CanvasTexture {
+  const normalizedColor = (baseColor || '#ECE3CF').toLowerCase();
+  const cacheKey = `${normalizedColor}:${verticalStriations ? 'v' : 'h'}`;
+  const cached = paperEdgeCache.get(cacheKey);
+  if (cached) return cached;
+
   const canvas = document.createElement('canvas');
   canvas.width = 256;
   canvas.height = 512;
@@ -405,7 +428,7 @@ function drawPaperEdges(baseColor: string, verticalStriations: boolean): THREE.C
 
   if (verticalStriations) {
     for (let x = 0; x < canvas.width; x += 2) {
-      const alpha = (x % 6 === 0 ? 0.14 : 0.05);
+      const alpha = x % 6 === 0 ? 0.14 : 0.05;
       ctx.fillStyle = x % 4 === 0 ? `rgba(92,72,48,${alpha})` : `rgba(255,255,255,${alpha})`;
       ctx.fillRect(x, 0, 1, canvas.height);
     }
@@ -426,7 +449,63 @@ function drawPaperEdges(baseColor: string, verticalStriations: boolean): THREE.C
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  paperEdgeCache.set(cacheKey, tex);
   return tex;
+}
+
+function drawCoverImagePreservingAspect(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  targetW: number,
+  targetH: number,
+  baseBgColor: string,
+  addSpineFoldShadow: boolean
+) {
+  ctx.clearRect(0, 0, targetW, targetH);
+  ctx.fillStyle = baseBgColor || '#1E293B';
+  ctx.fillRect(0, 0, targetW, targetH);
+
+  const imgRatio = img.naturalWidth / Math.max(1, img.naturalHeight);
+  const targetRatio = targetW / targetH;
+  const ratioDiff = Math.abs(imgRatio - targetRatio);
+
+  if (ratioDiff <= 0.14) {
+    // Aspect ratios closely match: fill edge-to-edge without noticeable crop or distortion
+    let sx = 0;
+    let sy = 0;
+    let sw = img.naturalWidth;
+    let sh = img.naturalHeight;
+    if (imgRatio > targetRatio) {
+      sw = img.naturalHeight * targetRatio;
+      sx = (img.naturalWidth - sw) / 2;
+    } else {
+      sh = img.naturalWidth / targetRatio;
+      sy = (img.naturalHeight - sh) / 2;
+    }
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetW, targetH);
+  } else {
+    // Preserve entire published artwork cleanly with letterbox padding (never distort/crop)
+    let dw = targetW;
+    let dh = targetH;
+    if (imgRatio > targetRatio) {
+      dh = targetW / imgRatio;
+    } else {
+      dw = targetH * imgRatio;
+    }
+    const dx = (targetW - dw) / 2;
+    const dy = (targetH - dh) / 2;
+    ctx.drawImage(img, 0, 0, img.naturalWidth, img.naturalHeight, dx, dy, dw, dh);
+  }
+
+  if (addSpineFoldShadow) {
+    const fold = ctx.createLinearGradient(0, 0, 28, 0);
+    fold.addColorStop(0, 'rgba(0,0,0,0.28)');
+    fold.addColorStop(0.5, 'rgba(255,255,255,0.08)');
+    fold.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = fold;
+    ctx.fillRect(0, 0, 28, targetH);
+  }
 }
 
 export function createBookTextureSet(
@@ -434,8 +513,8 @@ export function createBookTextureSet(
   maxAnisotropy = 4
 ): BookTextureSet {
   const frontCanvas = document.createElement('canvas');
-  frontCanvas.width = 512;
-  frontCanvas.height = 768;
+  frontCanvas.width = 768;
+  frontCanvas.height = 1152;
   drawEditorialFrontCover(frontCanvas, book);
   const front = new THREE.CanvasTexture(frontCanvas);
   front.colorSpace = THREE.SRGBColorSpace;
@@ -446,40 +525,23 @@ export function createBookTextureSet(
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       const ctx = frontCanvas.getContext('2d');
-      if (!ctx) return;
-      ctx.clearRect(0, 0, frontCanvas.width, frontCanvas.height);
-      // Draw fitted cover
-      const imgRatio = img.naturalWidth / Math.max(1, img.naturalHeight);
-      const targetRatio = frontCanvas.width / frontCanvas.height;
-      let sx = 0;
-      let sy = 0;
-      let sw = img.naturalWidth;
-      let sh = img.naturalHeight;
-      if (imgRatio > targetRatio) {
-        sw = img.naturalHeight * targetRatio;
-        sx = (img.naturalWidth - sw) / 2;
-      } else {
-        sh = img.naturalWidth / targetRatio;
-        sy = (img.naturalHeight - sh) / 2;
-      }
-      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, frontCanvas.width, frontCanvas.height);
-
-      // Subtle spine fold shadow for realism
-      const fold = ctx.createLinearGradient(0, 0, 22, 0);
-      fold.addColorStop(0, 'rgba(0,0,0,0.28)');
-      fold.addColorStop(0.5, 'rgba(255,255,255,0.08)');
-      fold.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = fold;
-      ctx.fillRect(0, 0, 22, frontCanvas.height);
-
+      if (!ctx || img.naturalWidth < 20 || img.naturalHeight < 20) return;
+      drawCoverImagePreservingAspect(
+        ctx,
+        img,
+        frontCanvas.width,
+        frontCanvas.height,
+        book.primaryColor,
+        true
+      );
       front.needsUpdate = true;
     };
     img.src = book.frontCoverUrl;
   }
 
   const backCanvas = document.createElement('canvas');
-  backCanvas.width = 512;
-  backCanvas.height = 768;
+  backCanvas.width = 768;
+  backCanvas.height = 1152;
   drawBackCover(backCanvas, book);
   const back = new THREE.CanvasTexture(backCanvas);
   back.colorSpace = THREE.SRGBColorSpace;
@@ -490,16 +552,23 @@ export function createBookTextureSet(
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       const ctx = backCanvas.getContext('2d');
-      if (!ctx) return;
-      ctx.drawImage(img, 0, 0, backCanvas.width, backCanvas.height);
+      if (!ctx || img.naturalWidth < 20) return;
+      drawCoverImagePreservingAspect(
+        ctx,
+        img,
+        backCanvas.width,
+        backCanvas.height,
+        book.primaryColor,
+        false
+      );
       back.needsUpdate = true;
     };
     img.src = book.backCoverUrl;
   }
 
   const spineCanvas = document.createElement('canvas');
-  spineCanvas.width = 160;
-  spineCanvas.height = 768;
+  spineCanvas.width = 200;
+  spineCanvas.height = 1152;
   drawSpine(spineCanvas, book);
   const spine = new THREE.CanvasTexture(spineCanvas);
   spine.colorSpace = THREE.SRGBColorSpace;
@@ -517,11 +586,8 @@ export function createBookTextureSet(
     img.src = book.spineUrl;
   }
 
-  const foreEdge = drawPaperEdges(book.paperEdgeColor, true);
-  foreEdge.anisotropy = maxAnisotropy;
-
-  const topBottomEdge = drawPaperEdges(book.paperEdgeColor, false);
-  topBottomEdge.anisotropy = maxAnisotropy;
+  const foreEdge = drawPaperEdges(book.paperEdgeColor, true, maxAnisotropy);
+  const topBottomEdge = drawPaperEdges(book.paperEdgeColor, false, maxAnisotropy);
 
   const bumpMap = getOrCreateBumpTexture(book.coverMaterial);
 
@@ -536,8 +602,6 @@ export function createBookTextureSet(
       front.dispose();
       back.dispose();
       spine.dispose();
-      foreEdge.dispose();
-      topBottomEdge.dispose();
     },
   };
 }

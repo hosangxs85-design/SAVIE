@@ -6,9 +6,23 @@ import type {
   SavieReadingProgress,
 } from '../types/savie';
 
-const PROGRESS_KEY = 'savie-progress-map-v2';
-const BOOKMARKS_PREFIX = 'savie-bm-v2:';
-const HIGHLIGHTS_PREFIX = 'savie-hl-v2:';
+const LEGACY_GUEST_PROGRESS_KEY = 'savie-progress-map-v2';
+
+function scopeSuffix(userId: string | null | undefined): string {
+  return userId ? `u:${userId}` : 'guest';
+}
+
+function progressStorageKey(userId: string | null | undefined): string {
+  return userId ? `savie-progress-v2:${scopeSuffix(userId)}` : LEGACY_GUEST_PROGRESS_KEY;
+}
+
+function bookmarksStorageKey(userId: string | null | undefined, bookKey: string): string {
+  return `savie-bm-v2:${scopeSuffix(userId)}:${bookKey}`;
+}
+
+function highlightsStorageKey(userId: string | null | undefined, bookKey: string): string {
+  return `savie-hl-v2:${scopeSuffix(userId)}:${bookKey}`;
+}
 
 function readJson<T>(key: string, fallback: T): T {
   try {
@@ -27,22 +41,46 @@ function writeJson(key: string, value: unknown): void {
   }
 }
 
-export function loadLocalProgressMap(): Record<string, SavieReadingProgress> {
-  return readJson<Record<string, SavieReadingProgress>>(PROGRESS_KEY, {});
+export function loadLocalProgressMap(
+  userId?: string | null
+): Record<string, SavieReadingProgress> {
+  const raw = readJson<Record<string, Partial<SavieReadingProgress>>>(progressStorageKey(userId), {});
+  const normalized: Record<string, SavieReadingProgress> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!v) continue;
+    normalized[k] = {
+      bookKey: v.bookKey || k,
+      bookTitle: v.bookTitle || '',
+      bookAuthor: v.bookAuthor || '',
+      status: v.status || 'none',
+      isFavorite: Boolean(v.isFavorite),
+      rating: v.rating ?? 0,
+      currentPage: v.currentPage ?? 1,
+      totalPages: v.totalPages ?? 1,
+      locator: v.locator ?? null,
+      progressPercent: v.progressPercent ?? 0,
+      lastReadAt: v.lastReadAt || new Date(0).toISOString(),
+    };
+  }
+  return normalized;
 }
 
-export function saveLocalProgressEntry(entry: SavieReadingProgress): Record<string, SavieReadingProgress> {
-  const prev = loadLocalProgressMap();
+export function saveLocalProgressEntry(
+  userId: string | null | undefined,
+  entry: SavieReadingProgress
+): Record<string, SavieReadingProgress> {
+  const key = progressStorageKey(userId);
+  const prev = loadLocalProgressMap(userId);
   const next = { ...prev, [entry.bookKey]: entry };
-  writeJson(PROGRESS_KEY, next);
+  writeJson(key, next);
   return next;
 }
 
 export async function fetchCloudProgressMap(
   userId: string
 ): Promise<Record<string, SavieReadingProgress>> {
-  const local = loadLocalProgressMap();
-  if (!isSupabaseConfigured || !supabase) return local;
+  const scopedLocal = loadLocalProgressMap(userId);
+  if (!isSupabaseConfigured || !supabase) return scopedLocal;
 
   const { data, error } = await supabase
     .from('reading_progress')
@@ -50,15 +88,16 @@ export async function fetchCloudProgressMap(
     .eq('user_id', userId)
     .order('last_read_at', { ascending: false });
 
-  if (error || !data) return local;
+  if (error || !data) return scopedLocal;
 
-  const merged: Record<string, SavieReadingProgress> = { ...local };
+  const merged: Record<string, SavieReadingProgress> = { ...scopedLocal };
   for (const row of data) {
     const cloudEntry: SavieReadingProgress = {
       bookKey: row.book_key,
       bookTitle: row.book_title,
       bookAuthor: row.book_author,
       status: row.status,
+      isFavorite: Boolean((row as { is_favorite?: boolean }).is_favorite),
       rating: row.rating,
       currentPage: row.current_page,
       totalPages: row.total_pages,
@@ -71,7 +110,7 @@ export async function fetchCloudProgressMap(
       merged[row.book_key] = cloudEntry;
     }
   }
-  writeJson(PROGRESS_KEY, merged);
+  writeJson(progressStorageKey(userId), merged);
   return merged;
 }
 
@@ -87,10 +126,11 @@ export async function syncReadingProgress(
     totalPages?: number;
     locator?: string | null;
     status?: ReadingStatus;
+    isFavorite?: boolean;
     rating?: number;
   }
 ): Promise<Record<string, SavieReadingProgress>> {
-  const currentMap = loadLocalProgressMap();
+  const currentMap = loadLocalProgressMap(userId);
   const prev = currentMap[params.bookKey];
   const currentPage = Math.max(1, params.currentPage ?? prev?.currentPage ?? 1);
   const totalPages = Math.max(1, params.totalPages ?? prev?.totalPages ?? 1);
@@ -105,11 +145,15 @@ export async function syncReadingProgress(
     }
   }
 
+  const isFavorite =
+    params.isFavorite !== undefined ? params.isFavorite : Boolean(prev?.isFavorite);
+
   const nextEntry: SavieReadingProgress = {
     bookKey: params.bookKey,
     bookTitle: params.bookTitle,
     bookAuthor: params.bookAuthor,
     status,
+    isFavorite,
     rating: params.rating ?? prev?.rating ?? 0,
     currentPage,
     totalPages,
@@ -118,7 +162,7 @@ export async function syncReadingProgress(
     lastReadAt: new Date().toISOString(),
   };
 
-  const nextMap = saveLocalProgressEntry(nextEntry);
+  const nextMap = saveLocalProgressEntry(userId, nextEntry);
 
   if (userId && isSupabaseConfigured && supabase) {
     await supabase.from('reading_progress').upsert(
@@ -130,6 +174,7 @@ export async function syncReadingProgress(
         book_id: params.bookId || null,
         personal_book_id: params.personalBookId || null,
         status: nextEntry.status,
+        is_favorite: nextEntry.isFavorite,
         rating: nextEntry.rating,
         current_page: nextEntry.currentPage,
         total_pages: nextEntry.totalPages,
@@ -144,8 +189,12 @@ export async function syncReadingProgress(
   return nextMap;
 }
 
-export async function loadBookBookmarks(userId: string | null, bookKey: string): Promise<SavieBookmark[]> {
-  const local = readJson<SavieBookmark[]>(BOOKMARKS_PREFIX + bookKey, []);
+export async function loadBookBookmarks(
+  userId: string | null,
+  bookKey: string
+): Promise<SavieBookmark[]> {
+  const storageKey = bookmarksStorageKey(userId, bookKey);
+  const local = readJson<SavieBookmark[]>(storageKey, []);
   if (!userId || !isSupabaseConfigured || !supabase) return local;
 
   const { data, error } = await supabase
@@ -164,7 +213,7 @@ export async function loadBookBookmarks(userId: string | null, bookKey: string):
     note: r.note,
     createdAt: r.created_at,
   }));
-  writeJson(BOOKMARKS_PREFIX + bookKey, mapped);
+  writeJson(storageKey, mapped);
   return mapped;
 }
 
@@ -172,14 +221,15 @@ export async function addBookBookmark(
   userId: string | null,
   bookmark: Omit<SavieBookmark, 'id' | 'createdAt'>
 ): Promise<SavieBookmark[]> {
-  const local = readJson<SavieBookmark[]>(BOOKMARKS_PREFIX + bookmark.bookKey, []);
+  const storageKey = bookmarksStorageKey(userId, bookmark.bookKey);
+  const local = readJson<SavieBookmark[]>(storageKey, []);
   const item: SavieBookmark = {
     ...bookmark,
     id: crypto.randomUUID(),
     createdAt: new Date().toISOString(),
   };
   const next = [item, ...local.filter((b) => b.pageNumber !== bookmark.pageNumber)];
-  writeJson(BOOKMARKS_PREFIX + bookmark.bookKey, next);
+  writeJson(storageKey, next);
 
   if (userId && isSupabaseConfigured && supabase) {
     await supabase.from('bookmarks').insert({
@@ -199,9 +249,10 @@ export async function removeBookBookmark(
   bookKey: string,
   pageNumber: number
 ): Promise<SavieBookmark[]> {
-  const local = readJson<SavieBookmark[]>(BOOKMARKS_PREFIX + bookKey, []);
+  const storageKey = bookmarksStorageKey(userId, bookKey);
+  const local = readJson<SavieBookmark[]>(storageKey, []);
   const next = local.filter((b) => b.pageNumber !== pageNumber);
-  writeJson(BOOKMARKS_PREFIX + bookKey, next);
+  writeJson(storageKey, next);
 
   if (userId && isSupabaseConfigured && supabase) {
     await supabase
@@ -218,7 +269,8 @@ export async function loadBookHighlights(
   userId: string | null,
   bookKey: string
 ): Promise<SavieHighlight[]> {
-  const local = readJson<SavieHighlight[]>(HIGHLIGHTS_PREFIX + bookKey, []);
+  const storageKey = highlightsStorageKey(userId, bookKey);
+  const local = readJson<SavieHighlight[]>(storageKey, []);
   if (!userId || !isSupabaseConfigured || !supabase) return local;
 
   const { data, error } = await supabase
@@ -238,7 +290,7 @@ export async function loadBookHighlights(
     color: r.color,
     createdAt: r.created_at,
   }));
-  writeJson(HIGHLIGHTS_PREFIX + bookKey, mapped);
+  writeJson(storageKey, mapped);
   return mapped;
 }
 
@@ -246,14 +298,15 @@ export async function addBookHighlight(
   userId: string | null,
   highlight: Omit<SavieHighlight, 'id' | 'createdAt'>
 ): Promise<SavieHighlight[]> {
-  const local = readJson<SavieHighlight[]>(HIGHLIGHTS_PREFIX + highlight.bookKey, []);
+  const storageKey = highlightsStorageKey(userId, highlight.bookKey);
+  const local = readJson<SavieHighlight[]>(storageKey, []);
   const item: SavieHighlight = {
     ...highlight,
     id: crypto.randomUUID(),
     createdAt: new Date().toISOString(),
   };
   const next = [item, ...local];
-  writeJson(HIGHLIGHTS_PREFIX + highlight.bookKey, next);
+  writeJson(storageKey, next);
 
   if (userId && isSupabaseConfigured && supabase) {
     await supabase.from('highlights').insert({
@@ -274,9 +327,10 @@ export async function removeBookHighlight(
   bookKey: string,
   highlightId: string
 ): Promise<SavieHighlight[]> {
-  const local = readJson<SavieHighlight[]>(HIGHLIGHTS_PREFIX + bookKey, []);
+  const storageKey = highlightsStorageKey(userId, bookKey);
+  const local = readJson<SavieHighlight[]>(storageKey, []);
   const next = local.filter((h) => h.id !== highlightId);
-  writeJson(HIGHLIGHTS_PREFIX + bookKey, next);
+  writeJson(storageKey, next);
 
   if (userId && isSupabaseConfigured && supabase) {
     await supabase

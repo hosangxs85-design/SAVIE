@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
   ArrowLeft,
@@ -6,7 +6,11 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  ExternalLink,
   Info,
+  Layers,
+  RefreshCw,
+  ShieldAlert,
   Star,
   Trash2,
   ZoomIn,
@@ -18,10 +22,20 @@ import {
   detectWebGLProfile,
   scheduleNextThreeFrame,
 } from '../../engines/webglSupport';
+import { applyEditionSelectionToBook, toProxyCoverUrl } from '../../lib/bookHelpers';
+import { isSafeHttpUrl } from '../../lib/errors';
 import { formatFileSize } from '../../lib/vietnamese';
+import { fetchWorkEditions } from '../../services/bookIntelligenceService';
 import { downloadAuthorizedPersonalBook } from '../../services/personalBookService';
 import { useToast } from '../../context/ToastContext';
-import type { ReadingStatus, SavieBook, SavieReadingProgress } from '../../types/savie';
+import { BookStatusControls } from '../common/BookStatusBadges';
+import { VerificationBadgePanel } from '../common/VerificationBadgePanel';
+import type {
+  ReadingStatus,
+  SavieBook,
+  SavieEdition,
+  SavieReadingProgress,
+} from '../../types/savie';
 
 interface BookDetailStudioProps {
   book: SavieBook;
@@ -32,7 +46,7 @@ interface BookDetailStudioProps {
   onStartReading: (book: SavieBook) => void;
   onUpdateProgressMeta: (
     book: SavieBook,
-    patch: { status?: ReadingStatus; rating?: number }
+    patch: { status?: ReadingStatus; isFavorite?: boolean; rating?: number }
   ) => void;
   onDeletePersonalBook: (book: SavieBook) => Promise<void>;
 }
@@ -45,7 +59,7 @@ const ANGLE_PRESETS: { id: string; label: string; x: number; y: number }[] = [
 ];
 
 export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
-  book,
+  book: initialBook,
   progress,
   effectsQuality,
   reduceMotion,
@@ -61,6 +75,26 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
+  const [extraEditions, setExtraEditions] = useState<SavieEdition[]>([]);
+  const [selectedEditionId, setSelectedEditionId] = useState<string | undefined>(
+    initialBook.selectedEditionId
+  );
+  const [loadingEditions, setLoadingEditions] = useState(false);
+
+  const book = useMemo(() => {
+    const mergedEditions = [
+      ...(initialBook.editions || []),
+      ...extraEditions.filter(
+        (ex) => !(initialBook.editions || []).some((orig) => orig.id === ex.id)
+      ),
+    ];
+    const withEditions: SavieBook = {
+      ...initialBook,
+      editions: mergedEditions,
+    };
+    if (!selectedEditionId) return withEditions;
+    return applyEditionSelectionToBook(withEditions, selectedEditionId);
+  }, [extraEditions, initialBook, selectedEditionId]);
 
   const rotTargetRef = useRef({ x: -0.05, y: 0.28 });
   const zoomTargetRef = useRef(0); // -0.9 .. +1.1
@@ -70,7 +104,9 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
   useEffect(() => {
     rotTargetRef.current = { x: -0.05, y: 0.28 };
     zoomTargetRef.current = 0;
-  }, [book.bookKey]);
+    setExtraEditions([]);
+    setSelectedEditionId(initialBook.selectedEditionId);
+  }, [initialBook.bookKey, initialBook.selectedEditionId]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -203,7 +239,7 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
     let disposed = false;
 
     const tick = () => {
-      if (disposed) return;
+      if (disposed || document.visibilityState === 'hidden') return;
       const now = performance.now();
       const dt = Math.min(0.05, Math.max(0.001, (now - prev) / 1000));
       prev = now;
@@ -221,10 +257,23 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
       frameHandle = scheduleNextThreeFrame(renderer, webgl.isSoftwareGl, tick);
     };
 
+    const onVisibilityChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === 'visible') {
+        prev = performance.now();
+        frameHandle?.cancel();
+        frameHandle = scheduleNextThreeFrame(renderer, webgl.isSoftwareGl, tick);
+      } else {
+        frameHandle?.cancel();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     frameHandle = scheduleNextThreeFrame(renderer, webgl.isSoftwareGl, tick);
 
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       frameHandle?.cancel();
       resizeObs.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onDown);
@@ -237,6 +286,51 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
       renderer.dispose();
     };
   }, [book, effectsQuality]);
+
+  const handleLoadOpenLibraryEditions = async () => {
+    const workKey = book.work?.openLibraryWorkKey;
+    if (!workKey || loadingEditions) return;
+    setLoadingEditions(true);
+    try {
+      const res = await fetchWorkEditions(workKey);
+      const mapped: SavieEdition[] = res.editions
+        .filter((ed) => ed.isbn13 || ed.isbn10 || ed.coverUrl || ed.publisher)
+        .slice(0, 10)
+        .map((ed) => ({
+          id: `ol:${ed.id}`,
+          workId: book.work?.id || book.id,
+          editionLabel: ed.editionLabel || `${ed.publisher || 'Open Library'} (${ed.publishedYear || 'N/A'})`,
+          isbn10: ed.isbn10,
+          isbn13: ed.isbn13,
+          publisher: ed.publisher,
+          publishedYear: ed.publishedYear,
+          language: ed.language || book.language,
+          pageCount: ed.pageCount,
+          dimensions: ed.dimensions,
+          frontCoverUrl: toProxyCoverUrl(ed.coverUrl),
+          spineUrl: null,
+          backCoverUrl: null,
+          coverImageSourceUrl: ed.coverUrl,
+          coverProvider: ed.coverProvider || 'Open Library Covers API',
+          dataProvider: ed.dataProvider || 'Open Library Editions API',
+          dataSourceUrl: ed.dataSourceUrl,
+          coverVerified: Boolean(ed.coverUrl),
+          verificationStatus: ed.coverUrl ? 'verified' : 'partially_verified',
+          contentFormat: book.canRead ? 'chapters' : 'info_only',
+          legalSourceUrl: book.legalSourceUrl || ed.dataSourceUrl,
+          gutenbergId: book.gutenbergId ?? null,
+          canRead: book.canRead,
+          canDownload: book.canDownload,
+          copyrightInfo: book.copyrightInfo,
+        }));
+      setExtraEditions(mapped);
+      showToast(`Đã tải ${mapped.length} ấn bản xác thực từ Open Library.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Không thể tra cứu danh sách ấn bản.', 'error');
+    } finally {
+      setLoadingEditions(false);
+    }
+  };
 
   const handleDownload = async () => {
     if (!book.canDownload || downloading) return;
@@ -251,7 +345,6 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
     }
   };
 
-  const currentStatus = progress?.status || 'none';
   const currentRating = progress?.rating || 0;
 
   return (
@@ -263,7 +356,7 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400"
         >
           <ArrowLeft className="w-4 h-4" />
-          <span>Quay lại kệ sách 3D</span>
+          <span>Quay lại thư viện</span>
         </button>
       </div>
 
@@ -333,75 +426,142 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
           </p>
         </section>
 
-        {/* Right Column: Metadata, Status, Provenance & Actions */}
-        <section className="lg:col-span-7 bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 md:p-8">
-          <div className="text-xs font-semibold uppercase tracking-wider text-blue-700 dark:text-blue-400 mb-2">
-            {book.genre} · {book.publishedYear} · {book.language}
+        {/* Right Column: Work, Edition Selector, Verification, Status & Actions */}
+        <section className="lg:col-span-7 bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 md:p-8 space-y-5">
+          <div>
+            <div className="text-xs font-semibold uppercase tracking-wider text-blue-700 dark:text-blue-400 mb-2">
+              {[book.genre, book.publishedYear, book.language].filter(Boolean).join(' · ')}
+            </div>
+
+            <h1 className="font-savie-serif text-3xl md:text-4xl font-semibold text-slate-900 dark:text-white leading-tight">
+              {book.title}
+            </h1>
+            {book.originalTitle && book.originalTitle !== book.title && (
+              <p className="text-xs text-slate-500 mt-1">
+                Tên nguyên tác: <span className="italic">{book.originalTitle}</span>
+              </p>
+            )}
+            <p className="text-base text-slate-600 dark:text-slate-300 mt-1.5 font-medium">
+              {book.author}
+            </p>
           </div>
 
-          <h1 className="font-savie-serif text-3xl md:text-4xl font-semibold text-slate-900 dark:text-white leading-tight">
-            {book.title}
-          </h1>
-          <p className="text-base text-slate-600 dark:text-slate-300 mt-1.5 font-medium">
-            {book.author}
-          </p>
+          {book.description && (
+            <p className="text-sm md:text-[15px] leading-relaxed text-slate-700 dark:text-slate-300">
+              {book.description}
+            </p>
+          )}
 
-          <p className="mt-5 text-sm md:text-[15px] leading-relaxed text-slate-700 dark:text-slate-300">
-            {book.description}
-          </p>
+          {/* Work vs Edition Selector + Open Library Lookup */}
+          {(book.editions && book.editions.length > 0) || book.work?.openLibraryWorkKey ? (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5 bg-slate-50/50 dark:bg-slate-900/40">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                  <span>Ấn bản đang chọn ({book.editions?.length || 1} ấn bản)</span>
+                </span>
+                {book.work?.openLibraryWorkKey && (
+                  <button
+                    type="button"
+                    disabled={loadingEditions}
+                    onClick={() => void handleLoadOpenLibraryEditions()}
+                    className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${loadingEditions ? 'animate-spin' : ''}`} />
+                    <span>{loadingEditions ? 'Đang tra cứu…' : 'Tra cứu thêm ấn bản Open Library'}</span>
+                  </button>
+                )}
+              </div>
 
-          {/* Compact Metadata Grid */}
-          <dl className="mt-6 grid grid-cols-2 sm:grid-cols-3 gap-4 py-4 border-y border-slate-200 dark:border-slate-800 text-xs">
-            <div>
-              <dt className="text-slate-500 mb-0.5">Nhà xuất bản / Nguồn</dt>
-              <dd className="font-semibold text-slate-900 dark:text-white">{book.publisher}</dd>
+              {book.editions && book.editions.length > 0 && (
+                <select
+                  aria-label="Chọn ấn bản sách"
+                  value={selectedEditionId || book.editions[0].id}
+                  onChange={(e) => setSelectedEditionId(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-[var(--savie-surface)] text-xs font-medium text-slate-800 dark:text-slate-100"
+                >
+                  {book.editions.map((ed) => (
+                    <option key={ed.id} value={ed.id}>
+                      {ed.editionLabel}
+                      {ed.isbn13 ? ` · ISBN-13: ${ed.isbn13}` : ed.isbn10 ? ` · ISBN-10: ${ed.isbn10}` : ''}
+                      {ed.coverVerified ? ' · Có bìa thật' : ' · Chưa có bìa'}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
+          ) : null}
+
+          {/* Compact Bibliographic Grid — only render fields that truly exist */}
+          <dl className="grid grid-cols-2 sm:grid-cols-3 gap-4 py-4 border-y border-slate-200 dark:border-slate-800 text-xs">
+            {book.publisher && (
+              <div>
+                <dt className="text-slate-500 mb-0.5">Nhà xuất bản</dt>
+                <dd className="font-semibold text-slate-900 dark:text-white">{book.publisher}</dd>
+              </div>
+            )}
+            {book.isbn13 && (
+              <div>
+                <dt className="text-slate-500 mb-0.5">ISBN-13</dt>
+                <dd className="font-mono font-semibold text-slate-900 dark:text-white">{book.isbn13}</dd>
+              </div>
+            )}
+            {book.isbn10 && (
+              <div>
+                <dt className="text-slate-500 mb-0.5">ISBN-10</dt>
+                <dd className="font-mono font-semibold text-slate-900 dark:text-white">{book.isbn10}</dd>
+              </div>
+            )}
+            {book.pageCount && (
+              <div>
+                <dt className="text-slate-500 mb-0.5">Số trang</dt>
+                <dd className="font-semibold text-slate-900 dark:text-white">
+                  {book.pageCount} trang
+                </dd>
+              </div>
+            )}
+            {book.dimensions && (
+              <div>
+                <dt className="text-slate-500 mb-0.5">Kích thước</dt>
+                <dd className="font-semibold text-slate-900 dark:text-white">{book.dimensions}</dd>
+              </div>
+            )}
+            {book.chapterCount ? (
+              <div>
+                <dt className="text-slate-500 mb-0.5">Số chương đã nạp</dt>
+                <dd className="font-semibold text-slate-900 dark:text-white">
+                  {book.chapterCount} chương
+                </dd>
+              </div>
+            ) : null}
             <div>
-              <dt className="text-slate-500 mb-0.5">Số trang</dt>
+              <dt className="text-slate-500 mb-0.5">Phân phối nội dung</dt>
               <dd className="font-semibold text-slate-900 dark:text-white">
-                {book.pageCount ? `${book.pageCount} trang` : 'Chưa xác định'}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-slate-500 mb-0.5">Định dạng đọc</dt>
-              <dd className="font-semibold text-slate-900 dark:text-white uppercase">
-                {book.format === 'chapters' ? 'Văn bản chương hồi' : book.format}
+                {book.canRead ? 'Toàn văn hợp pháp' : 'Thông tin thư mục & nguồn gốc'}
               </dd>
             </div>
           </dl>
 
-          {/* Reading Status & Star Rating */}
-          <div className="mt-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          {/* SAVIE Bibliographic & Cover Verification Panel */}
+          <VerificationBadgePanel
+            verification={book.verification}
+            legalSourceUrl={book.legalSourceUrl}
+            dataSourceUrl={book.dataSourceUrl}
+            coverImageSourceUrl={book.coverImageSourceUrl}
+            coverProvider={book.coverProvider}
+          />
+
+          {/* Reading Status, Independent Favorite & Star Rating */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <span className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1.5">
-                Trạng thái đọc
+                Đánh dấu cá nhân
               </span>
-              <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 p-1 gap-1">
-                {(
-                  [
-                    { id: 'want', label: 'Muốn đọc' },
-                    { id: 'reading', label: 'Đang đọc' },
-                    { id: 'done', label: 'Đã đọc' },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() =>
-                      onUpdateProgressMeta(book, {
-                        status: currentStatus === item.id ? 'none' : item.id,
-                      })
-                    }
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                      currentStatus === item.id
-                        ? 'bg-blue-700 text-white'
-                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
+              <BookStatusControls
+                book={book}
+                progress={progress}
+                onUpdateProgressMeta={onUpdateProgressMeta}
+              />
             </div>
 
             <div>
@@ -435,7 +595,7 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
           </div>
 
           {progress && progress.currentPage > 1 && (
-            <div className="mt-5 p-3.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-900 flex items-center justify-between gap-3">
+            <div className="p-3.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-900 flex items-center justify-between gap-3">
               <div className="text-xs text-blue-950 dark:text-blue-100">
                 Tiến độ đã lưu: <strong>Trang {progress.currentPage}/{progress.totalPages}</strong> (
                 {progress.progressPercent}%)
@@ -443,17 +603,53 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
             </div>
           )}
 
+          {!book.canRead && (
+            <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-xs space-y-2">
+              <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold">
+                    Tác phẩm thuộc diện bảo hộ bản quyền ({book.copyrightInfo})
+                  </p>
+                  <p className="mt-0.5 opacity-90">
+                    SAVIE tôn trọng bản quyền xuất bản: chỉ lưu dữ liệu thư mục, bìa sách thật xác
+                    thực và không tạo chương giả từ bản tóm tắt.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Primary Actions */}
-          <div className="mt-6 flex flex-wrap items-center gap-3">
-            {book.canRead && (
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            {book.canRead ? (
               <button
                 type="button"
                 onClick={() => onStartReading(book)}
                 className="min-h-[44px] px-6 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors"
               >
                 <BookOpen className="w-4 h-4" />
-                <span>{progress && progress.currentPage > 1 ? 'Đọc tiếp sách' : 'Đọc sách'}</span>
+                <span>
+                  {book.gutenbergId && book.chapters.length === 0
+                    ? 'Nạp toàn văn & Đọc sách'
+                    : progress && progress.currentPage > 1
+                      ? 'Đọc tiếp sách'
+                      : 'Đọc sách'}
+                </span>
               </button>
+            ) : (
+              (book.legalSourceUrl || book.dataSourceUrl) &&
+              isSafeHttpUrl(book.legalSourceUrl || book.dataSourceUrl || '') && (
+                <a
+                  href={book.legalSourceUrl || book.dataSourceUrl || '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[44px] px-5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Xem nguồn xuất bản chính thức</span>
+                </a>
+              )
             )}
 
             <button
@@ -461,7 +657,7 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
               onClick={onBackToShelf}
               className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
             >
-              Quay lại kệ sách
+              Quay lại thư viện
             </button>
 
             <button
@@ -470,7 +666,7 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
               className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
             >
               <Info className="w-4 h-4 text-blue-700 dark:text-blue-400" />
-              <span>Xem thông tin chi tiết</span>
+              <span>Xem thông số 3D &amp; bản quyền</span>
               {detailsExpanded ? (
                 <ChevronUp className="w-4 h-4" />
               ) : (
@@ -512,27 +708,25 @@ export const BookDetailStudio: React.FC<BookDetailStudioProps> = ({
               ))}
           </div>
 
-          {/* Extended Bibliographic & Cover Provenance Panel */}
+          {/* Extended Physical 3D & Provenance Panel */}
           {detailsExpanded && (
-            <div className="mt-6 p-4 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 text-xs space-y-2.5 text-slate-700 dark:text-slate-300">
+            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 text-xs space-y-2.5 text-slate-700 dark:text-slate-300">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <p>
                   <span className="text-slate-500">Nguồn bìa trước:</span>{' '}
                   <strong>
                     {book.coverSource === 'published'
-                      ? 'Ảnh bìa xuất bản chính thức'
-                      : book.coverSource === 'curated_illustration'
-                        ? 'Ảnh bìa minh họa tuyển chọn'
-                        : book.coverSource === 'user_uploaded'
-                          ? 'Trích xuất từ tệp do bạn tải lên'
-                          : 'Bìa phụ trợ tạo tự động'}
+                      ? `Bìa xuất bản xác thực (${book.coverProvider || 'Open Library'})`
+                      : book.coverSource === 'user_uploaded'
+                        ? 'Trích xuất từ tệp do bạn tải lên'
+                        : 'Chưa có bìa xác thực (bìa trống trung thực)'}
                   </strong>
                 </p>
                 <p>
                   <span className="text-slate-500">Gáy &amp; Bìa sau 3D:</span>{' '}
                   <strong>
                     {book.spineGenerated || book.backGenerated
-                      ? 'Đồ họa phụ trợ dựng bởi SAVIE'
+                      ? 'Đồ họa thư mục SAVIE theo thông số ấn bản'
                       : 'Ảnh bìa gốc đầy đủ'}
                   </strong>
                 </p>

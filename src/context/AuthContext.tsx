@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
+import { deriveInitialUsername } from '../lib/identity';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
   clearAuthParamsFromUrl,
@@ -21,7 +22,11 @@ interface AuthContextValue {
   clearNotices: () => void;
   exitRecoveryMode: () => void;
   refreshProfile: () => Promise<void>;
-  updateProfile: (patch: { displayName?: string; avatarUrl?: string | null }) => Promise<void>;
+  updateProfile: (patch: {
+    username?: string;
+    displayName?: string;
+    avatarUrl?: string | null;
+  }) => Promise<void>;
   signOut: () => Promise<void>;
 }
 
@@ -44,13 +49,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const p = await syncAndFetchProfile(u);
       setProfile(p);
     } catch {
+      const fallbackName =
+        (u.user_metadata?.full_name as string | undefined)?.trim() ||
+        (u.user_metadata?.name as string | undefined)?.trim() ||
+        'Độc giả SAVIE';
+      const fallbackUsername = deriveInitialUsername(
+        (u.user_metadata?.username as string | undefined) || fallbackName
+      );
       setProfile({
         id: u.id,
+        username: fallbackUsername,
         email: u.email || '',
-        displayName:
-          (u.user_metadata?.full_name as string | undefined) ||
-          u.email?.split('@')[0] ||
-          'Độc giả SAVIE',
+        displayName: fallbackName,
         avatarUrl: (u.user_metadata?.avatar_url as string | undefined) || null,
         role: 'reader',
         createdAt: u.created_at,
@@ -112,9 +122,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [loadProfileForUser, session?.user]);
 
   const updateProfile = useCallback(
-    async (patch: { displayName?: string; avatarUrl?: string | null }) => {
+    async (patch: { username?: string; displayName?: string; avatarUrl?: string | null }) => {
       if (!session?.user) throw new Error('Bạn cần đăng nhập để cập nhật hồ sơ.');
-      const updated = await updateUserProfile(session.user.id, patch);
+      const updated = await updateUserProfile(patch);
       setProfile(updated);
     },
     [session?.user]

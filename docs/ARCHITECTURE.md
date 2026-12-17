@@ -1,67 +1,73 @@
-# ARCHITECTURE — SAVIE V2.0 (Core Experience Rebuild)
+# ARCHITECTURE — SAVIE (Thư viện Mở Dữ liệu Sách Thật & 3 Chế độ Hiển thị)
 
-- **Thương hiệu**: **SAVIE** (Màu chủ đạo: `#1D4ED8` SAVIE Blue, nền Trắng / Trắng kem / Giấy / Tối)
+- **Thương hiệu**: **SAVIE – Thư viện mở** (Màu chủ đạo: `#1D4ED8` SAVIE Blue, nền Trắng / Trắng kem / Giấy / Tối)
 - **Frontend Stack**: React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + Three.js (`three`)
-- **PDF & EPUB Engines**: `pdfjs-dist` (Web Worker + HiDPI proportional canvas) + `jszip` + `dompurify`
-- **Backend Architecture**: Supabase (Authentication, PostgreSQL, Private Storage `private-personal-books`, Row Level Security) kèm fallback cục bộ trung thực (IndexedDB + `localStorage`) khi chưa cấu hình biến môi trường Supabase.
+- **Backend Server (`server.ts`)**: Express + Vite middleware (dev) / Static serving (prod), tích hợp Proxy an toàn tới **Google Books API**, **Open Library Search & Works/Editions API**, **Open Library Covers API**, **Project Gutenberg RDF/HTML/TXT** (kèm TTL cache 15 phút & danh sách domain cho phép cho `cover-proxy`). Biến môi trường `GOOGLE_BOOKS_API_KEY` được đọc hoàn toàn trên server, không lộ ra frontend.
+- **PDF & EPUB Engines**: `pdfjs-dist` + `jszip` + `dompurify` + bộ phân giải chương nguyên tác `chapterParser.ts` (Part → Chapter → Subsection → Paragraphs → Footnotes → Estimated Pages).
+- **Database & Security**: Supabase (Authentication, PostgreSQL, Private Storage `private-personal-books`, Row Level Security) kèm fallback cục bộ cô lập theo tài khoản (`IndexedDB` + `localStorage`).
 
 ---
 
-## 1. Cấu trúc Dự án Thực tế (`src/` & `supabase/`)
+## 1. Kiến trúc Dữ liệu Thật: Work vs Edition & Kiểm chứng Thư mục
+
+1. **Tách biệt Tác phẩm (`SavieWork`) và Ấn bản (`SavieEdition`)**:
+   - `SavieWork`: Thông tin tác phẩm gốc (`title`, `originalTitle`, `authors`, `genre`, `originalLanguage`, `compositionYear`, `openLibraryWorkKey`, `description`, `editions[]`).
+   - `SavieEdition`: Từng ấn bản cụ thể (`editionLabel`, `isbn10`, `isbn13`, `publisher`, `publishedYear`, `language`, `pageCount`, `dimensions`, `frontCoverUrl`, `coverProvider`, `dataProvider`, `dataSourceUrl`, `verificationStatus`, `legalSourceUrl`, `gutenbergId`, `canRead`, `copyrightInfo`).
+2. **Bìa sách xuất bản thật (Zero AI Covers)**:
+   - Bìa được đối chiếu từ Open Library Covers API / Google Books API qua `bibliographicMatcher.ts` (so khớp tiêu đề, tác giả, ISBN, ngôn ngữ, nhà xuất bản, năm xuất bản), kiểm tra HTTP/MIME thực tế (`/api/books/verify-cover`) và tải qua `/api/books/cover-proxy`.
+   - Cuốn sách chưa có bìa xác thực hiển thị nhãn trung thực `"Chưa có bìa xác thực"` trên khung giữ nguyên tỷ lệ khung bìa xuất bản.
+3. **Nội dung nguyên tác & Bản quyền hợp pháp (Zero Summary Pseudo-Chapters)**:
+   - Tác phẩm Public Domain (`gutenbergId`) tải toàn văn HTML/TXT hợp pháp từ Project Gutenberg, loại bỏ boilerplate đầu/cuối tự động.
+   - Tác phẩm bảo hộ bản quyền đặt `canRead: false`, `contentDistributionKind: 'restricted_info_only'`, hiển thị đầy đủ metadata & liên kết nguồn chính thức, tuyệt đối không nạp bài tóm tắt làm chương sách.
+4. **SAVIE Book Intelligence & Verification (`VerificationBadgePanel.tsx`, `bookIntelligenceService.ts`)**:
+   - Theo dõi 6 trạng thái: `metadataStatus`, `coverStatus`, `editionStatus`, `tocStatus`, `contentStatus`, `copyrightStatus`, kèm `verificationSources[]` và `lastVerifiedAt`.
+
+---
+
+## 2. Hệ thống 3 Chế độ Hiển thị, Trình đọc & Quản trị Thư viện
+
+1. **Thanh điều hướng thống nhất (`SavieHeader.tsx`)**:
+   - PC trái → phải: `Trang chủ` → `Thư viện` → `Đang đọc` | `Ngẫu nhiên` → `Tìm kiếm` → `Avatar` (menu thả xuống gồm `Hồ sơ cá nhân`, `Chỉnh sửa thông tin`, `Cài đặt quyền riêng tư`, `Cài đặt`, `Câu hỏi thường gặp`, `Quản trị thư viện`, `Đăng xuất`).
+   - Mobile/PE: Thanh trên (`Ngẫu nhiên`, `Tìm kiếm`, `Avatar`) và thanh dưới cùng (`Trang chủ`, `Thư viện`, `Đang đọc`).
+2. **3 Chế độ hiển thị thư viện**:
+   - Chế độ 1: `Library2DView.tsx` (mặc định).
+   - Chế độ 2: `LibraryShelf3D.tsx` (Tủ sách gỗ 3D, PC & Mobile).
+   - Chế độ 3: `Showcase3DView.tsx` (Trưng bày 3D, chỉ PC, chuyển đổi trực tiếp giữa các ấn bản).
+3. **Trình đọc nguyên tác (`SavieReader3D.tsx`)**:
+   - Tải toàn văn theo chương theo nhu cầu từ Project Gutenberg / Supabase `book_chapters`, mục lục phân cấp `Phần / Chương / Tiểu mục`, **tìm kiếm toàn văn trong sách**, điều hướng `Ch. trước` / `Ch. sau`, hiển thị chú thích chân trang (`Footnotes`), dấu trang & tô sáng đồng bộ theo tài khoản.
+4. **Khu vực Quản trị Thư viện (`LibraryAdminView.tsx`)**:
+   - Kiểm tra độ đầy đủ dữ liệu, phát hiện sách thiếu bìa thật hoặc trùng lặp, tìm kiếm & ghép ấn bản từ Google Books / Open Library, kiểm tra ảnh bìa thật, nhập toàn văn Public Domain từ Project Gutenberg hoặc tải tệp hợp pháp (`.epub`, `.html`, `.txt`) và lưu bản ghi đã xác minh.
+
+---
+
+## 3. Cấu trúc Tệp Chính
 
 ```text
-supabase/
-├── migrations/0001_savie_v2_core.sql   # profiles, user_preferences, books, personal_books,
-│                                       # reading_progress, bookmarks, highlights, RLS & Storage bucket
-└── seed.sql                            # Dữ liệu mẫu tùy chọn cho bảng books
+server.ts                                         # Backend API Proxy (/api/books/*) + Vite Dev / Static Prod Server
+supabase/migrations/
+├── 0001_savie_v2_core.sql                        # 7 bảng cốt lõi, RLS, bucket private-personal-books
+├── 0002_savie_v2_1_identity_and_security.sql     # username duy nhất, trigger bảo vệ role & owner
+├── 0003_savie_3mode_and_favorites.sql            # Additive: is_favorite, enhanced_display_enabled, display_mode
+└── 0004_savie_real_books_and_editions.sql        # Additive: works, book_editions, book_chapters, cover_assets, verification JSON
 
 src/
-├── App.tsx                             # App shell & điều hướng 5 màn hình lõi (library, detail, reader, account, auth)
-├── index.css & styles/savie.css        # Design tokens SAVIE Blue, theme-paper, theme-dark, 3D flip keyframes
-├── types/
-│   ├── database.ts                     # Kiểu dữ liệu bảng Supabase
-│   ├── savie.ts                        # Domain models (SavieBook, SavieReadingProgress, SaviePreferences, ...)
-│   └── book.ts                         # Kiểu tối giản cho tập dữ liệu trích đoạn mẫu
+├── App.tsx                                       # Điều phối home/library/reading/detail/reader/account/admin/auth
+├── data/books.ts                                 # Danh mục sách thư mục & Public Domain đã xác thực
 ├── lib/
-│   ├── supabase.ts                     # Khởi tạo client an toàn qua VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY
-│   ├── errors.ts                       # Ánh xạ lỗi Supabase tiếng Việt & kiểm tra URL an toàn (isSafeHttpUrl)
-│   └── vietnamese.ts                   # Chuẩn hóa tìm kiếm tiếng Việt không dấu, định dạng dung lượng & ngày
+│   ├── bibliographicMatcher.ts                   # Đối chiếu ISBN, tên sách, tác giả, ngôn ngữ, nhà xuất bản
+│   ├── chapterParser.ts                          # Tách Phần / Chương / Tiểu mục / Đoạn / Footnotes & lọc boilerplate
+│   └── bookHelpers.ts, supabase.ts, identity.ts, errors.ts, vietnamese.ts
 ├── services/
-│   ├── authService.ts                  # Đăng ký/đăng nhập Email, OAuth Google/Facebook, xác minh email, quên/đặt lại mật khẩu
-│   ├── profileService.ts               # Đồng bộ & cập nhật hồ sơ profiles
-│   ├── bookService.ts                  # Tải catalog từ Supabase hoặc fallback bản trích đoạn mẫu (local_sample)
-│   ├── personalBookService.ts          # Upload PDF/EPUB riêng tư (Supabase Storage + IndexedDB), Signed URL, Download/Delete
-│   ├── progressService.ts              # Sync tiến độ đọc, trạng thái, rating, bookmarks, highlights
-│   └── preferencesService.ts           # Sync tùy chỉnh giao diện & không gian đọc
-├── context/
-│   ├── ToastContext.tsx
-│   ├── AuthContext.tsx
-│   └── PreferencesContext.tsx
-├── engines/
-│   ├── webglSupport.ts                 # Phát hiện Software WebGL (SwiftShader/llvmpipe), PMREM RoomEnvironment, fenceSync
-│   ├── bookCoverTextures.ts            # Sinh CanvasTexture 6 mặt sách (bìa trước, bìa sau, gáy, cạnh giấy, bump map chất liệu)
-│   ├── bookMeshBuilder.ts              # Dựng mô hình sách 3D đa thành phần (2 bìa cứng, gáy, khối ruột giấy lùi mép, headband)
-│   ├── pdfEngine.ts                    # PDF.js worker, render đúng tỷ lệ khung trang HiDPI, LRU page cache (14 trang)
-│   └── epubEngine.ts                   # Giải nén EPUB (OPF/Spine/Cover) + DOMPurify sanitize HTML
+│   ├── bookIntelligenceService.ts                # Tìm API, tra cứu ấn bản, verify bìa, nhập Gutenberg & lưu Supabase
+│   └── bookService.ts, progressService.ts, preferencesService.ts, personalBookService.ts, authService.ts, profileService.ts
 └── components/
-    ├── layout/SavieLogo.tsx & SavieHeader.tsx
-    ├── auth/SocialAuthButtons.tsx & AuthView.tsx
-    ├── profile/AccountView.tsx
-    ├── shelf/LibraryShelf3D.tsx        # Kệ sách 3D Three.js, kéo/chọn rút sách, dạt hàng xóm, xoay 360° & thu phóng
-    ├── detail/BookDetailStudio.tsx     # Không gian chi tiết 2 cột với bộ soi sách 3D 6 mặt + metadata & provenance
-    ├── upload/PersonalBookUploadModal.tsx # Nhập PDF/EPUB, tự trích xuất metadata & ảnh bìa
-    └── reader/SavieReader3D.tsx        # Trình đọc sách mở 3D (mở bìa, 2 trang / 1 trang, kéo lật trang, PDF & EPUB)
+    ├── admin/LibraryAdminView.tsx                # Công cụ quản trị thư viện, kiểm toán & nhập nội dung hợp pháp
+    ├── common/VerificationBadgePanel.tsx, BookStatusBadges.tsx, SavieUI.tsx, NotFoundView.tsx, AppErrorBoundary.tsx
+    ├── layout/SavieLogo.tsx, SavieHeader.tsx
+    ├── home/SavieHomeView.tsx
+    ├── library/Library2DView.tsx, ReadingListView.tsx
+    ├── shelf/LibraryShelf3D.tsx, Showcase3DView.tsx
+    ├── detail/BookDetailStudio.tsx               # Bộ chuyển ấn bản, kiểm chứng nguồn, thông số xuất bản thật
+    ├── reader/SavieReader3D.tsx                  # Tải chương on-demand, mục lục đa cấp, tìm kiếm trong sách, footnotes
+    └── profile/AccountView.tsx
 ```
-
----
-
-## 2. Ba trụ cột cốt lõi SAVIE V2.0
-
-1. **Hệ thống tài khoản người dùng (`authService`, `AuthView`, `AccountView`)**:
-   - Email/Mật khẩu, Google & Facebook OAuth qua Supabase, xác minh email, quên & đặt lại mật khẩu (`PASSWORD_RECOVERY`), quản lý hồ sơ, danh sách sách cá nhân, sách đang đọc và lịch sử đọc.
-2. **Không gian thư viện sách 3D & chọn sách trực tiếp (`LibraryShelf3D`, `BookDetailStudio`)**:
-   - Không gian WebGL Three.js có chiếu sáng tự nhiên, kệ gỗ kiến trúc, mô hình sách 6+ mặt có độ dày thực theo số trang.
-   - Rê chuột nâng sách nhẹ; nhấn hoặc kéo sách để rút ra vùng tiền cảnh trong khi sách bên cạnh dạt nhẹ chừa chỗ; xoay 360°, thu phóng, đổi cuốn khác mượt mà và trả sách về đúng khe kệ.
-3. **Trải nghiệm đọc sách mở 3D riêng của SAVIE (`SavieReader3D`, `pdfEngine`, `epubEngine`)**:
-   - Bắt đầu từ bìa đóng 3D mở ra bên trong; hỗ trợ 2 trang (PC) / 1 trang thích ứng (Mobile), gáy giữa có đổ bóng, kéo mép trang lật theo tay, phím mũi tên và vuốt cảm ứng.
-   - Tùy biến trực tiếp màu không gian nền, màu giấy, font chữ/cỡ chữ/giãn dòng (EPUB) và giữ nguyên tỷ lệ bố cục trang gốc (PDF) không dùng trình xem PDF mặc định của trình duyệt.

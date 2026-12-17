@@ -1,11 +1,15 @@
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { DEFAULT_SAVIE_PREFERENCES, type SaviePreferences } from '../types/savie';
 
-const PREFS_KEY = 'savie-preferences-v2';
+const GUEST_PREFS_KEY = 'savie-preferences-v2';
 
-export function loadLocalPreferences(): SaviePreferences {
+function prefsKey(userId?: string | null): string {
+  return userId ? `savie-preferences-v2:u:${userId}` : GUEST_PREFS_KEY;
+}
+
+export function loadLocalPreferences(userId?: string | null): SaviePreferences {
   try {
-    const raw = localStorage.getItem(PREFS_KEY);
+    const raw = localStorage.getItem(prefsKey(userId));
     if (!raw) return DEFAULT_SAVIE_PREFERENCES;
     const parsed = JSON.parse(raw) as Partial<SaviePreferences>;
     return { ...DEFAULT_SAVIE_PREFERENCES, ...parsed };
@@ -14,16 +18,19 @@ export function loadLocalPreferences(): SaviePreferences {
   }
 }
 
-export function saveLocalPreferences(prefs: SaviePreferences): void {
+export function saveLocalPreferences(
+  prefs: SaviePreferences,
+  userId?: string | null
+): void {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    localStorage.setItem(prefsKey(userId), JSON.stringify(prefs));
   } catch {
     // ignore
   }
 }
 
 export async function fetchUserPreferences(userId: string): Promise<SaviePreferences> {
-  const local = loadLocalPreferences();
+  const local = loadLocalPreferences(userId);
   if (!isSupabaseConfigured || !supabase) return local;
 
   const { data, error } = await supabase
@@ -45,8 +52,13 @@ export async function fetchUserPreferences(userId: string): Promise<SaviePrefere
     pageFlipAnimation: data.page_flip_animation,
     reduceMotion: data.reduce_motion,
     effectsQuality: data.effects_quality,
+    enhancedDisplayEnabled: Boolean(data.enhanced_display_enabled ?? false),
+    displayMode:
+      data.display_mode === 'shelf3d' || data.display_mode === 'showcase3d' || data.display_mode === '2d'
+        ? data.display_mode
+        : '2d',
   };
-  saveLocalPreferences(merged);
+  saveLocalPreferences(merged, userId);
   return merged;
 }
 
@@ -54,7 +66,7 @@ export async function saveUserPreferences(
   userId: string | null,
   prefs: SaviePreferences
 ): Promise<void> {
-  saveLocalPreferences(prefs);
+  saveLocalPreferences(prefs, userId);
   if (!userId || !isSupabaseConfigured || !supabase) return;
 
   await supabase.from('user_preferences').upsert(
@@ -70,6 +82,8 @@ export async function saveUserPreferences(
       page_flip_animation: prefs.pageFlipAnimation,
       reduce_motion: prefs.reduceMotion,
       effects_quality: prefs.effectsQuality,
+      enhanced_display_enabled: prefs.enhancedDisplayEnabled,
+      display_mode: prefs.displayMode,
     },
     { onConflict: 'user_id' }
   );

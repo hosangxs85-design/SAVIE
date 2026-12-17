@@ -30,6 +30,16 @@ export function mapSupabaseError(error: unknown, fallback = 'Đã có lỗi xả
   if (msg.includes('provider is not enabled') || msg.includes('unsupported provider')) {
     return 'Nhà cung cấp đăng nhập OAuth này chưa được kích hoạt trong cấu hình Supabase.';
   }
+  if (
+    msg.includes('idx_profiles_username') ||
+    msg.includes('duplicate key') ||
+    msg.includes('unique constraint')
+  ) {
+    return 'Tên người dùng (@username) này đã được sử dụng. Vui lòng chọn tên khác.';
+  }
+  if (msg.includes('profiles_username_format_chk')) {
+    return 'Tên người dùng (@username) không đúng định dạng quy định.';
+  }
   if (msg.includes('row-level security') || msg.includes('permission denied')) {
     return 'Bạn không có quyền thực hiện thao tác này trên dữ liệu riêng tư.';
   }

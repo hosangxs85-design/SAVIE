@@ -2,13 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
   BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  FileUp,
   Info,
   RotateCcw,
-  Search,
-  Undo2,
+  X,
   ZoomIn,
   ZoomOut,
-  FileUp,
 } from 'lucide-react';
 import { buildSavieBookMesh, type BuiltBookModel } from '../../engines/bookMeshBuilder';
 import {
@@ -17,19 +19,28 @@ import {
   scheduleNextThreeFrame,
 } from '../../engines/webglSupport';
 import { TAB_GROUPS } from '../../data/books';
-import { normalizeVietnamese } from '../../lib/vietnamese';
-import type { SavieBook, SavieReadingProgress } from '../../types/savie';
+import { matchesBookQuery } from '../../lib/bookHelpers';
+import { downloadAuthorizedPersonalBook } from '../../services/personalBookService';
+import { useToast } from '../../context/ToastContext';
+import { BookStatusControls } from '../common/BookStatusBadges';
+import type { ReadingStatus, SavieBook, SavieReadingProgress } from '../../types/savie';
 
 export type CategoryFilterId = 0 | 1 | 2 | 3 | 4 | 5;
 
 interface LibraryShelf3DProps {
   books: SavieBook[];
   progressMap: Record<string, SavieReadingProgress>;
+  searchQuery: string;
+  onClearSearch: () => void;
   activeCategory: CategoryFilterId;
   onCategoryChange: (id: CategoryFilterId) => void;
   onOpenDetail: (book: SavieBook) => void;
   onStartReading: (book: SavieBook) => void;
   onOpenUpload: () => void;
+  onUpdateProgressMeta: (
+    book: SavieBook,
+    patch: { status?: ReadingStatus; isFavorite?: boolean; rating?: number }
+  ) => void;
   selectedBookKey: string | null;
   onSelectBookKey: (key: string | null) => void;
   effectsQuality: 'lite' | 'standard' | 'high';
@@ -50,28 +61,33 @@ interface BookSlotRuntime {
   curScale: number;
 }
 
-const MAX_BOOKS_PER_ROW = 11;
-const ROW_SPACING = 2.65;
+const ROW_SPACING = 2.68;
 const SHELF_THICKNESS = 0.14;
 const BOOK_HEIGHT = 2.08;
+const BAY_DIVIDER_INTERVAL = 5;
 
 export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
   books,
   progressMap,
+  searchQuery,
+  onClearSearch,
   activeCategory,
   onCategoryChange,
   onOpenDetail,
   onStartReading,
   onOpenUpload,
+  onUpdateProgressMeta,
   selectedBookKey,
   onSelectBookKey,
   effectsQuality,
   reduceMotion,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
-  const [searchQuery, setSearchQuery] = useState('');
+  const { showToast } = useToast();
   const [hoveredBookKey, setHoveredBookKey] = useState<string | null>(null);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [navState, setNavState] = useState({ canLeft: false, canRight: false });
 
   // Imperative bridge refs for Three.js loop
   const selectedKeyRef = useRef<string | null>(selectedBookKey);
@@ -80,12 +96,15 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
   onSelectBookKeyRef.current = onSelectBookKey;
   const reduceMotionRef = useRef(reduceMotion);
   reduceMotionRef.current = reduceMotion;
+  const slotsRef = useRef<BookSlotRuntime[]>([]);
+  const progressMapRef = useRef(progressMap);
+  progressMapRef.current = progressMap;
 
-  // Inspection orientation & zoom refs
-  const inspectRotRef = useRef({ x: -0.06, y: 0.34 });
-  const inspectZoomRef = useRef(0); // -0.9 (closer) to +1.2 (farther)
-  const panOffsetRef = useRef({ x: 0, y: 0 });
-  const panBoundsRef = useRef({ minX: -2, maxX: 2, minY: -1, maxY: 1 });
+  // Inspection orientation, zoom & horizontal shelf-section offset (via < and > buttons only)
+  const inspectRotRef = useRef({ x: -0.05, y: 0.24 });
+  const inspectZoomRef = useRef(0);
+  const shelfOffsetXRef = useRef(0);
+  const shelfBoundsRef = useRef({ minX: 0, maxX: 0 });
 
   const filteredBooks = useMemo(() => {
     let list =
@@ -97,14 +116,8 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
               : b.categoryGroup === activeCategory
           );
 
-    const q = normalizeVietnamese(searchQuery);
-    if (q) {
-      list = list.filter(
-        (b) =>
-          normalizeVietnamese(b.title).includes(q) ||
-          normalizeVietnamese(b.author).includes(q) ||
-          normalizeVietnamese(b.genre).includes(q)
-      );
+    if (searchQuery.trim()) {
+      list = list.filter((b) => matchesBookQuery(b, searchQuery));
     }
     return list;
   }, [activeCategory, books, searchQuery]);
@@ -119,15 +132,23 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
     [filteredBooks, hoveredBookKey]
   );
 
-  // Reset inspection angles when switching selected book
+  // Sync dynamic spine status badges immediately whenever progressMap changes
+  useEffect(() => {
+    for (const slot of slotsRef.current) {
+      const p = progressMap[slot.book.bookKey];
+      slot.model.setSpineStatusBadge(p?.status ?? 'none', Boolean(p?.isFavorite));
+    }
+  }, [progressMap, filteredBooks]);
+
+  // Reset inspection angles when pulling a different book
   useEffect(() => {
     if (selectedBookKey) {
-      inspectRotRef.current = { x: -0.05, y: 0.28 };
+      inspectRotRef.current = { x: -0.05, y: 0.24 };
       inspectZoomRef.current = 0;
     }
   }, [selectedBookKey]);
 
-  // Escape key returns pulled book to shelf
+  // Escape key returns pulled book (State B -> State A)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && selectedKeyRef.current) {
@@ -137,6 +158,29 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+
+  const syncNavButtonAvailability = () => {
+    const { minX, maxX } = shelfBoundsRef.current;
+    const x = shelfOffsetXRef.current;
+    setNavState({
+      canLeft: x > minX + 0.05,
+      canRight: x < maxX - 0.05,
+    });
+  };
+
+  const slideShelfBy = (dir: -1 | 1) => {
+    if (selectedBookKey) return;
+    const { minX, maxX } = shelfBoundsRef.current;
+    const span = maxX - minX;
+    if (span <= 0.1) return;
+    const step = Math.max(1.8, Math.min(3.4, span * 0.48));
+    shelfOffsetXRef.current = THREE.MathUtils.clamp(
+      shelfOffsetXRef.current + dir * step,
+      minX,
+      maxX
+    );
+    syncNavButtonAvailability();
+  };
 
   // Main Three.js WebGL Library Scene
   useEffect(() => {
@@ -177,7 +221,7 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#EBF1F8');
-    scene.fog = new THREE.Fog('#EBF1F8', 13, 28);
+    scene.fog = new THREE.Fog('#EBF1F8', 13, 30);
 
     const disposeEnv = attachRoomEnvironment(renderer, scene);
 
@@ -187,10 +231,9 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
       0.1,
       60
     );
-    camera.position.set(0, 0.4, 8.2);
+    camera.position.set(0, 0.25, 7.2);
 
-    // Lighting rig: hemisphere + warm key directional + cool rim fill
-    const hemiLight = new THREE.HemisphereLight('#F8FAFC', '#B89B78', 0.85);
+    const hemiLight = new THREE.HemisphereLight('#F8FAFC', '#B89B78', 0.9);
     scene.add(hemiLight);
 
     const keyLight = new THREE.DirectionalLight('#FFF7ED', 1.65);
@@ -199,9 +242,9 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
       keyLight.castShadow = true;
       keyLight.shadow.mapSize.set(1024, 1024);
       keyLight.shadow.camera.near = 1;
-      keyLight.shadow.camera.far = 24;
-      keyLight.shadow.camera.left = -7;
-      keyLight.shadow.camera.right = 7;
+      keyLight.shadow.camera.far = 26;
+      keyLight.shadow.camera.left = -8;
+      keyLight.shadow.camera.right = 8;
       keyLight.shadow.camera.top = 6;
       keyLight.shadow.camera.bottom = -6;
       keyLight.shadow.bias = -0.0005;
@@ -212,7 +255,6 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
     fillLight.position.set(-5.5, 2.5, 5.0);
     scene.add(fillLight);
 
-    // Root bookshelf & floor architecture
     const libraryGroup = new THREE.Group();
     scene.add(libraryGroup);
 
@@ -238,47 +280,72 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
       roughness: 0.45,
       metalness: 0.15,
     });
-    disposableMats.push(woodMat, darkWoodMat, backWallMat, savieTrimMat);
+    const plinthTopMat = new THREE.MeshStandardMaterial({
+      color: '#D6B88D',
+      roughness: 0.52,
+      metalness: 0.05,
+    });
+    const plinthBaseMat = new THREE.MeshStandardMaterial({
+      color: '#513724',
+      roughness: 0.7,
+      metalness: 0.05,
+    });
+    disposableMats.push(woodMat, darkWoodMat, backWallMat, savieTrimMat, plinthTopMat, plinthBaseMat);
 
     // Back architectural wall
-    const wallGeo = new THREE.PlaneGeometry(36, 22);
+    const wallGeo = new THREE.PlaneGeometry(46, 24);
     disposableGeos.push(wallGeo);
     const wallMesh = new THREE.Mesh(wallGeo, backWallMat);
-    wallMesh.position.set(0, 0, -1.6);
+    wallMesh.position.set(0, 0, -1.65);
     wallMesh.receiveShadow = true;
     libraryGroup.add(wallMesh);
 
-    // Compute shelf rows from filteredBooks
-    const rowCount = Math.max(1, Math.ceil(filteredBooks.length / MAX_BOOKS_PER_ROW));
+    // Distribute books across 2 wide multi-section rows so horizontal < and > arrows navigate sections cleanly
+    const rowCount = filteredBooks.length <= 6 ? 1 : 2;
+    const perRow = Math.max(1, Math.ceil(filteredBooks.length / rowCount));
     const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     const slots: BookSlotRuntime[] = [];
 
-    // Arrange books into balanced rows
     const rows: SavieBook[][] = Array.from({ length: rowCount }, () => []);
     filteredBooks.forEach((b, i) => {
-      rows[Math.floor(i / MAX_BOOKS_PER_ROW)].push(b);
+      const rIdx = Math.min(rowCount - 1, Math.floor(i / perRow));
+      rows[rIdx].push(b);
     });
 
     const rowWidths: number[] = [];
     const shelfTotalHeight = rowCount * ROW_SPACING;
     const topRowY = ((rowCount - 1) * ROW_SPACING) / 2;
 
+    const dividerGeo = new THREE.BoxGeometry(0.11, ROW_SPACING - SHELF_THICKNESS, 1.65);
+    disposableGeos.push(dividerGeo);
+
     rows.forEach((rowBooks, rIdx) => {
       const builtModels = rowBooks.map((b) => buildSavieBookMesh(b, { maxAnisotropy }));
-      const gap = 0.065;
-      const totalWidth = builtModels.reduce((acc, m) => acc + m.thickness + gap, -gap);
+      const gap = 0.075;
+      const bayExtra = Math.floor(Math.max(0, rowBooks.length - 1) / BAY_DIVIDER_INTERVAL) * 0.24;
+      const totalWidth =
+        builtModels.reduce((acc, m) => acc + m.thickness + gap, -gap) + bayExtra;
       rowWidths.push(totalWidth);
 
       let cursorX = -totalWidth / 2;
       const shelfFloorY = topRowY - rIdx * ROW_SPACING - BOOK_HEIGHT / 2;
 
       builtModels.forEach((model, sIdx) => {
+        if (sIdx > 0 && sIdx % BAY_DIVIDER_INTERVAL === 0) {
+          const dividerX = cursorX + 0.06;
+          const divider = new THREE.Mesh(dividerGeo, woodMat);
+          divider.position.set(dividerX, shelfFloorY + (ROW_SPACING - SHELF_THICKNESS) / 2, -0.05);
+          divider.castShadow = true;
+          divider.receiveShadow = true;
+          libraryGroup.add(divider);
+          cursorX += 0.24;
+        }
+
         const book = rowBooks[sIdx];
         const centerX = cursorX + model.thickness / 2;
         cursorX += model.thickness + gap;
 
-        // Spine facing viewer (+Z) -> rotate Y by +Math.PI/2 so -X spine faces +Z
-        const basePos = new THREE.Vector3(centerX, shelfFloorY + model.height / 2, 0.05);
+        const basePos = new THREE.Vector3(centerX, shelfFloorY + model.height / 2, 0.06);
         const slot: BookSlotRuntime = {
           book,
           model,
@@ -292,6 +359,9 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
           curRotZ: 0,
           curScale: 1,
         };
+        const prog = progressMapRef.current[book.bookKey];
+        model.setSpineStatusBadge(prog?.status ?? 'none', Boolean(prog?.isFavorite));
+
         model.group.position.copy(slot.curPos);
         model.group.rotation.set(0, slot.curRotY, 0);
         libraryGroup.add(model.group);
@@ -299,8 +369,10 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
       });
     });
 
-    const cabinetWidth = Math.max(6.2, ...rowWidths.map((w) => w + 1.4));
-    const cabinetHeight = Math.max(3.2, shelfTotalHeight + 0.8);
+    slotsRef.current = slots;
+
+    const cabinetWidth = Math.max(7.4, ...rowWidths.map((w) => w + 1.4));
+    const cabinetHeight = Math.max(3.2, shelfTotalHeight + 0.85);
 
     // Cabinet back panel
     const backPanelGeo = new THREE.BoxGeometry(cabinetWidth, cabinetHeight, 0.14);
@@ -310,7 +382,7 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
     backPanel.receiveShadow = true;
     libraryGroup.add(backPanel);
 
-    // Horizontal shelf planks + SAVIE Blue subtle edge inlay
+    // Horizontal shelf planks + SAVIE Blue front edge trim
     const plankGeo = new THREE.BoxGeometry(cabinetWidth, SHELF_THICKNESS, 1.75);
     const trimGeo = new THREE.BoxGeometry(cabinetWidth - 0.12, 0.028, 0.03);
     disposableGeos.push(plankGeo, trimGeo);
@@ -349,19 +421,44 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
     rightSide.receiveShadow = true;
     libraryGroup.add(rightSide);
 
-    // Update pan boundaries based on cabinet size
-    const halfSpanX = Math.max(0.8, cabinetWidth / 2 - 2.2);
-    const halfSpanY = Math.max(0.4, (rowCount - 1) * (ROW_SPACING * 0.45));
-    panBoundsRef.current = {
-      minX: -halfSpanX,
-      maxX: halfSpanX,
-      minY: -halfSpanY,
-      maxY: halfSpanY,
-    };
-    panOffsetRef.current.x = THREE.MathUtils.clamp(panOffsetRef.current.x, -halfSpanX, halfSpanX);
-    panOffsetRef.current.y = THREE.MathUtils.clamp(panOffsetRef.current.y, -halfSpanY, halfSpanY);
+    // 3D Foreground Flat Display Plinth (State B pedestal)
+    const plinthGroup = new THREE.Group();
+    const plinthTopGeo = new THREE.BoxGeometry(2.6, 0.12, 1.45);
+    const plinthBaseGeo = new THREE.BoxGeometry(2.25, 0.22, 1.18);
+    const plinthAccentGeo = new THREE.BoxGeometry(2.45, 0.025, 0.03);
+    disposableGeos.push(plinthTopGeo, plinthBaseGeo, plinthAccentGeo);
 
-    // Pointer & Interaction State
+    const plinthTop = new THREE.Mesh(plinthTopGeo, plinthTopMat);
+    plinthTop.receiveShadow = true;
+    plinthTop.castShadow = true;
+    plinthGroup.add(plinthTop);
+
+    const plinthBase = new THREE.Mesh(plinthBaseGeo, plinthBaseMat);
+    plinthBase.position.set(0, -0.17, 0);
+    plinthBase.receiveShadow = true;
+    plinthBase.castShadow = true;
+    plinthGroup.add(plinthBase);
+
+    const plinthAccent = new THREE.Mesh(plinthAccentGeo, savieTrimMat);
+    plinthAccent.position.set(0, 0.045, 0.72);
+    plinthGroup.add(plinthAccent);
+
+    plinthGroup.position.set(0, -3.5, 3.05);
+    plinthGroup.visible = false;
+    scene.add(plinthGroup);
+
+    // Compute horizontal section bounds for < and > arrow buttons
+    const updateShelfBounds = () => {
+      const aspect = (container.clientWidth || 800) / Math.max(1, container.clientHeight || 560);
+      const visibleHalfSpan = aspect < 1 ? 1.55 : 2.35;
+      const halfSpanX = Math.max(0, cabinetWidth / 2 - visibleHalfSpan);
+      shelfBoundsRef.current = { minX: -halfSpanX, maxX: halfSpanX };
+      shelfOffsetXRef.current = THREE.MathUtils.clamp(shelfOffsetXRef.current, -halfSpanX, halfSpanX);
+      syncNavButtonAvailability();
+    };
+    updateShelfBounds();
+
+    // Pointer & Interaction State (NO left-mouse-drag shelf panning!)
     const raycaster = new THREE.Raycaster();
     const pointerNdc = new THREE.Vector2();
     let localHoveredKey: string | null = null;
@@ -372,11 +469,10 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
     let downY = 0;
     let lastX = 0;
     let lastY = 0;
-    let dragMode: 'none' | 'pan' | 'rotate_book' | 'pull_book' = 'none';
+    let dragMode: 'none' | 'rotate_book' | 'pull_book' = 'none';
     let dragDistance = 0;
     let hitBookOnDown: string | null = null;
 
-    // Pinch zoom tracking
     const activePointers = new Map<number, { x: number; y: number }>();
     let prevPinchDist = 0;
 
@@ -411,15 +507,14 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
       const hitKey = hitTestBook(e.clientX, e.clientY);
       hitBookOnDown = hitKey;
 
-      if (selectedKeyRef.current && hitKey === selectedKeyRef.current) {
+      if (selectedKeyRef.current) {
+        // In State B, dragging the pulled book (or stage) rotates the book on its plinth
         dragMode = 'rotate_book';
-      } else if (selectedKeyRef.current && !hitKey) {
-        // Dragging foreground empty space also lets user rotate the pulled book comfortably
-        dragMode = 'rotate_book';
-      } else if (!selectedKeyRef.current && hitKey) {
+      } else if (hitKey) {
+        // In State A, dragging/tapping a book pulls it from the shelf; empty space does NOT pan
         dragMode = 'pull_book';
       } else {
-        dragMode = 'pan';
+        dragMode = 'none';
       }
 
       try {
@@ -434,7 +529,6 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
         activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       }
 
-      // Two-finger pinch zoom
       if (activePointers.size === 2 && selectedKeyRef.current) {
         const pts = Array.from(activePointers.values());
         const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
@@ -447,18 +541,15 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
       }
 
       if (!pointerDown || e.pointerId !== pointerId) {
-        // Hover raycast
         const hitKey = hitTestBook(e.clientX, e.clientY);
         if (hitKey !== localHoveredKey) {
           localHoveredKey = hitKey;
           setHoveredBookKey(hitKey);
         }
-        renderer.domElement.style.cursor = hitKey
-          ? selectedKeyRef.current === hitKey
-            ? 'grab'
-            : 'pointer'
-          : selectedKeyRef.current
-            ? 'grab'
+        renderer.domElement.style.cursor = selectedKeyRef.current
+          ? 'grab'
+          : hitKey
+            ? 'pointer'
             : 'default';
         return;
       }
@@ -474,27 +565,15 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
         inspectRotRef.current.y += dx * 0.011;
         inspectRotRef.current.x = THREE.MathUtils.clamp(
           inspectRotRef.current.x + dy * 0.009,
-          -1.15,
-          1.15
+          -1.05,
+          1.05
         );
       } else if (dragMode === 'pull_book') {
-        // Dragging down/forward pulls book out smoothly; dragging up returns it
-        if (dragDistance > 16 && hitBookOnDown) {
+        // Pulling/dragging a book pulls it out onto the foreground display plinth
+        if (dragDistance > 14 && hitBookOnDown) {
           onSelectBookKeyRef.current(hitBookOnDown);
           dragMode = 'rotate_book';
         }
-      } else if (dragMode === 'pan') {
-        const b = panBoundsRef.current;
-        panOffsetRef.current.x = THREE.MathUtils.clamp(
-          panOffsetRef.current.x - dx * 0.0085,
-          b.minX,
-          b.maxX
-        );
-        panOffsetRef.current.y = THREE.MathUtils.clamp(
-          panOffsetRef.current.y + dy * 0.0085,
-          b.minY,
-          b.maxY
-        );
       }
     };
 
@@ -509,16 +588,8 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
 
         if (wasTap) {
           const hitKey = hitTestBook(e.clientX, e.clientY);
-          if (hitKey) {
-            if (selectedKeyRef.current === hitKey) {
-              // Tapping already pulled-out book opens detail studio? No: keep inspect active, let action buttons handle Read/Detail or drag!
-            } else {
-              // Pull out clicked book (smoothly swaps any previously selected book back to shelf)
-              onSelectBookKeyRef.current(hitKey);
-            }
-          } else if (selectedKeyRef.current) {
-            // Clicking empty space returns pulled book cleanly to shelf
-            onSelectBookKeyRef.current(null);
+          if (hitKey && selectedKeyRef.current !== hitKey) {
+            onSelectBookKeyRef.current(hitKey);
           }
         }
         dragMode = 'none';
@@ -526,21 +597,13 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
     };
 
     const onWheel = (e: WheelEvent) => {
+      if (!selectedKeyRef.current) return;
       e.preventDefault();
-      if (selectedKeyRef.current) {
-        inspectZoomRef.current = THREE.MathUtils.clamp(
-          inspectZoomRef.current + e.deltaY * 0.0022,
-          -0.95,
-          1.25
-        );
-      } else {
-        const b = panBoundsRef.current;
-        panOffsetRef.current.x = THREE.MathUtils.clamp(
-          panOffsetRef.current.x + (e.deltaX || e.deltaY) * 0.0045,
-          b.minX,
-          b.maxX
-        );
-      }
+      inspectZoomRef.current = THREE.MathUtils.clamp(
+        inspectZoomRef.current + e.deltaY * 0.0022,
+        -0.95,
+        1.25
+      );
     };
 
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
@@ -556,20 +619,21 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      updateShelfBounds();
     });
     resizeObserver.observe(container);
 
-    // Animation state (pre-allocated)
     const targetCamPos = new THREE.Vector3();
     const targetLookAt = new THREE.Vector3();
     const currentLookAt = new THREE.Vector3(0, 0, 0);
     const targetPos = new THREE.Vector3();
+    const targetPlinthPos = new THREE.Vector3(0, -3.5, 3.05);
     let prevTime = performance.now();
     let frameHandle: { cancel: () => void } | null = null;
     let disposed = false;
 
     const tick = () => {
-      if (disposed) return;
+      if (disposed || document.visibilityState === 'hidden') return;
       const now = performance.now();
       const dt = Math.min(0.05, Math.max(0.001, (now - prevTime) / 1000));
       prevTime = now;
@@ -579,45 +643,51 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
 
       const selKey = selectedKeyRef.current;
       const selectedSlot = selKey ? slots.find((s) => s.book.bookKey === selKey) || null : null;
+      const isNarrow = (container.clientWidth || 800) < 640;
 
-      // Keep camera gently framing pulled book or shelf center
       if (selectedSlot) {
-        const inspectX = selectedSlot.basePos.x * 0.35;
-        const inspectY = selectedSlot.basePos.y * 0.35 + 0.05;
-        const isNarrow = (container.clientWidth || 800) < 640;
-        const baseZ = isNarrow ? 7.6 : 6.7;
-        targetCamPos.set(inspectX, inspectY + 0.18, baseZ + inspectZoomRef.current * 1.4);
-        targetLookAt.set(inspectX, inspectY, 2.35);
+        const inspectX = shelfOffsetXRef.current;
+        const inspectY = 0.34;
+        const baseZ = isNarrow ? 7.9 : 6.75;
+        targetCamPos.set(inspectX, inspectY + 0.14, baseZ + inspectZoomRef.current * 1.4);
+        targetLookAt.set(inspectX, inspectY - 0.16, 2.55);
+
+        plinthGroup.visible = true;
+        targetPlinthPos.set(inspectX, inspectY - 1.28, 3.12);
+        plinthGroup.position.lerp(targetPlinthPos, dampFast);
       } else {
-        const isNarrow = (container.clientWidth || 800) < 640;
-        const baseZ = isNarrow ? 8.8 : 7.8;
-        targetCamPos.set(panOffsetRef.current.x, panOffsetRef.current.y + 0.25, baseZ);
-        targetLookAt.set(panOffsetRef.current.x, panOffsetRef.current.y, 0);
+        const baseZ = isNarrow ? 8.3 : 6.95;
+        targetCamPos.set(shelfOffsetXRef.current, 0.18, baseZ);
+        targetLookAt.set(shelfOffsetXRef.current, 0, 0);
+
+        targetPlinthPos.set(shelfOffsetXRef.current, -3.6, 3.05);
+        plinthGroup.position.lerp(targetPlinthPos, dampFast);
+        if (plinthGroup.position.y < -3.3) {
+          plinthGroup.visible = false;
+        }
       }
 
       camera.position.lerp(targetCamPos, dampSmooth);
       currentLookAt.lerp(targetLookAt, dampSmooth);
       camera.lookAt(currentLookAt);
 
-      // Update every book's position, neighbor parting, hover lift, and foreground inspection
       for (const slot of slots) {
         const isSelected = selKey === slot.book.bookKey;
         const isHovered = !isSelected && localHoveredKey === slot.book.bookKey;
 
         if (isSelected) {
-          const inspectX = slot.basePos.x * 0.35;
-          const inspectY = slot.basePos.y * 0.35 + 0.06;
-          targetPos.set(inspectX, inspectY, 3.18);
+          const inspectX = shelfOffsetXRef.current;
+          const inspectY = 0.24;
+          targetPos.set(inspectX, inspectY, 3.16);
           slot.curPos.lerp(targetPos, dampFast);
           slot.curRotX = THREE.MathUtils.lerp(slot.curRotX, inspectRotRef.current.x, dampFast);
           slot.curRotY = THREE.MathUtils.lerp(slot.curRotY, inspectRotRef.current.y, dampFast);
           slot.curRotZ = THREE.MathUtils.lerp(slot.curRotZ, 0, dampFast);
-          slot.curScale = THREE.MathUtils.lerp(slot.curScale, 1.16, dampFast);
+          slot.curScale = THREE.MathUtils.lerp(slot.curScale, isNarrow ? 1.02 : 1.14, dampFast);
         } else {
-          // Neighbor shift if another book on the SAME shelf row is currently pulled out
           let shiftX = 0;
           if (selectedSlot && selectedSlot.shelfRow === slot.shelfRow) {
-            shiftX = slot.slotIndexInRow < selectedSlot.slotIndexInRow ? -0.22 : 0.22;
+            shiftX = slot.slotIndexInRow < selectedSlot.slotIndexInRow ? -0.2 : 0.2;
           }
           const hoverZ = isHovered ? 0.34 : 0;
           const hoverY = isHovered ? 0.06 : 0;
@@ -643,10 +713,24 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
       frameHandle = scheduleNextThreeFrame(renderer, webgl.isSoftwareGl, tick);
     };
 
+    const onVisibilityChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === 'visible') {
+        prevTime = performance.now();
+        frameHandle?.cancel();
+        frameHandle = scheduleNextThreeFrame(renderer, webgl.isSoftwareGl, tick);
+      } else {
+        frameHandle?.cancel();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     frameHandle = scheduleNextThreeFrame(renderer, webgl.isSoftwareGl, tick);
 
     return () => {
       disposed = true;
+      slotsRef.current = [];
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       frameHandle?.cancel();
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
@@ -663,16 +747,28 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
     };
   }, [effectsQuality, filteredBooks]);
 
+  const handleDownload = async (book: SavieBook) => {
+    if (!book.canDownload || downloading) return;
+    setDownloading(true);
+    try {
+      await downloadAuthorizedPersonalBook(book);
+      showToast('Đã tải xuống tệp sách.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Không thể tải xuống.', 'error');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
   return (
-    <div className="relative w-full h-[calc(100vh-4rem-3.5rem)] md:h-[calc(100vh-4rem)] overflow-hidden bg-[#EBF1F8] dark:bg-[#0B1120] select-none">
+    <div className="relative w-full h-[calc(100vh-4rem-3.75rem)] md:h-[calc(100vh-4rem)] overflow-hidden bg-[#EBF1F8] dark:bg-[#0B1120] select-none">
       {/* Isolated WebGL Canvas Mount */}
       {!webglUnavailable ? (
-        <div ref={mountRef} className="w-full h-full" aria-label="Không gian kệ sách 3D SAVIE" />
+        <div ref={mountRef} className="w-full h-full" aria-label="Không gian tủ sách 3D SAVIE" />
       ) : (
-        /* Graceful fallback ONLY when browser WebGL is completely unavailable */
-        <div className="w-full h-full overflow-y-auto p-6 pt-28 max-w-6xl mx-auto">
+        <div className="w-full h-full overflow-y-auto p-6 pt-20 max-w-6xl mx-auto">
           <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs">
-            Thiết bị hiện tại chưa bật tăng tốc phần cứng WebGL 3D. Đang hiển thị chế độ danh sách tương tác.
+            Thiết bị chưa hỗ trợ tăng tốc WebGL 3D. Đang hiển thị chế độ danh sách.
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
             {filteredBooks.map((b) => (
@@ -688,7 +784,9 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
                 >
                   {b.title}
                 </div>
-                <p className="font-semibold text-xs truncate text-slate-900 dark:text-white">{b.title}</p>
+                <p className="font-semibold text-xs truncate text-slate-900 dark:text-white">
+                  {b.title}
+                </p>
                 <p className="text-[11px] text-slate-500 truncate">{b.author}</p>
               </button>
             ))}
@@ -696,8 +794,8 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
         </div>
       )}
 
-      {/* Top Shelf Filter & Search Overlay (solid surface, never backdrop-blur over WebGL) */}
-      <div className="pointer-events-none absolute top-3 inset-x-3 md:inset-x-6 z-20 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+      {/* Top Category Tabs + Upload CTA */}
+      <div className="pointer-events-none absolute top-3 inset-x-3 md:inset-x-6 z-20 flex items-center justify-between gap-2.5">
         <div className="pointer-events-auto flex items-center gap-1.5 overflow-x-auto bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-700 rounded-xl p-1 shadow-sm max-w-full">
           {TAB_GROUPS.map((tab) => {
             const active = activeCategory === tab.id;
@@ -721,40 +819,53 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
           })}
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-2">
-          <div className="relative flex-1 sm:w-56">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Tìm tên sách, tác giả…"
-              aria-label="Tìm kiếm sách trên kệ"
-              className="w-full h-9 pl-8 pr-3 rounded-xl bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white shadow-sm"
-            />
-          </div>
+        <button
+          type="button"
+          onClick={onOpenUpload}
+          className="pointer-events-auto hidden sm:inline-flex items-center gap-1.5 h-9 px-3 rounded-xl bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-700 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 shadow-sm whitespace-nowrap shrink-0"
+        >
+          <FileUp className="w-3.5 h-3.5" />
+          <span>Thêm PDF / EPUB</span>
+        </button>
+      </div>
+
+      {/* State A Left / Right Shelf Section Arrows (ONLY way to browse shelves — no left-mouse pan) */}
+      {!selectedBook && !webglUnavailable && filteredBooks.length > 0 && (
+        <>
+          <button
+            type="button"
+            disabled={!navState.canLeft}
+            onClick={() => slideShelfBy(-1)}
+            aria-label="Lướt tủ sách sang trái"
+            className="absolute left-3 md:left-5 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-700 shadow-md flex items-center justify-center text-slate-800 dark:text-slate-100 hover:border-blue-600 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
 
           <button
             type="button"
-            onClick={onOpenUpload}
-            className="hidden sm:inline-flex items-center gap-1.5 h-9 px-3 rounded-xl bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-700 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 shadow-sm whitespace-nowrap"
+            disabled={!navState.canRight}
+            onClick={() => slideShelfBy(1)}
+            aria-label="Lướt tủ sách sang phải"
+            className="absolute right-3 md:right-5 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-700 shadow-md flex items-center justify-center text-slate-800 dark:text-slate-100 hover:border-blue-600 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
           >
-            <FileUp className="w-3.5 h-3.5" />
-            <span>Thêm PDF / EPUB</span>
+            <ChevronRight className="w-5 h-5" />
           </button>
-        </div>
-      </div>
+        </>
+      )}
 
-      {/* Empty state when category or search yields 0 books */}
+      {/* Empty state */}
       {filteredBooks.length === 0 && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10 px-4">
           <div className="pointer-events-auto max-w-sm bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 text-center shadow-md">
             <p className="font-savie-serif text-lg font-semibold text-slate-900 dark:text-white mb-1.5">
-              {activeCategory === 5 ? 'Tủ sách cá nhân đang trống' : 'Không tìm thấy cuốn sách phù hợp'}
+              {activeCategory === 5
+                ? 'Tủ sách cá nhân đang trống'
+                : 'Không tìm thấy cuốn sách phù hợp'}
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400 mb-4 leading-relaxed">
               {activeCategory === 5
-                ? 'Hãy tải lên tệp PDF hoặc EPUB của riêng bạn để đặt lên kệ sách 3D và đọc bất cứ lúc nào.'
+                ? 'Hãy tải lên tệp PDF hoặc EPUB của riêng bạn để đặt lên tủ sách 3D.'
                 : 'Thử xóa từ khóa tìm kiếm hoặc chuyển sang danh mục Tất cả.'}
             </p>
             <div className="flex items-center justify-center gap-2">
@@ -762,7 +873,7 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
                 <button
                   type="button"
                   onClick={onOpenUpload}
-                  className="h-9 px-4 rounded-xl bg-blue-700 text-white text-xs font-semibold"
+                  className="h-10 px-4 rounded-xl bg-blue-700 text-white text-xs font-semibold"
                 >
                   Tải PDF / EPUB ngay
                 </button>
@@ -770,12 +881,12 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setSearchQuery('');
+                    onClearSearch();
                     onCategoryChange(0);
                   }}
-                  className="h-9 px-4 rounded-xl bg-blue-700 text-white text-xs font-semibold"
+                  className="h-10 px-4 rounded-xl bg-blue-700 text-white text-xs font-semibold"
                 >
-                  Xem toàn bộ kệ sách
+                  Xem toàn bộ tủ sách
                 </button>
               )}
             </div>
@@ -783,44 +894,41 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
         </div>
       )}
 
-      {/* Hover Tooltip Caption when browsing shelf */}
+      {/* State A Hover / Idle Hint */}
       {!selectedBook && hoveredBook && (
         <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-20 bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2 shadow-md text-center max-w-[90vw]">
           <p className="font-savie-serif text-sm font-semibold text-slate-900 dark:text-white truncate">
             {hoveredBook.title}
           </p>
           <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
-            {hoveredBook.author} · {hoveredBook.genre} · Nhấn hoặc kéo để rút sách ra xem 360°
+            {hoveredBook.author} · Nhấn hoặc kéo sách ra để xem trên bệ trưng bày
           </p>
         </div>
       )}
 
-      {/* Idle Guidance Caption */}
       {!selectedBook && !hoveredBook && filteredBooks.length > 0 && (
         <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-20 bg-[var(--savie-surface)] border border-slate-200/80 dark:border-slate-800 rounded-xl px-3.5 py-1.5 text-[11px] text-slate-600 dark:text-slate-400 shadow-sm whitespace-nowrap">
-          Chạm vào gáy sách để rút ra xoay 360° · Kéo ngang để lướt kệ sách
+          Nhấn hoặc kéo sách ra khỏi kệ · Dùng nút ‹ › hai bên để đổi khoang tủ
         </div>
       )}
 
-      {/* Foreground Pulled-Book Inspection Action Bar */}
+      {/* State B: Foreground Pulled-Book Inspection Card + X Close-to-Shelf Button */}
       {selectedBook && (
-        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-1.5rem)] max-w-2xl bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-700 rounded-2xl p-3.5 md:p-4 shadow-lg">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 text-[11px] font-medium text-blue-700 dark:text-blue-400 mb-0.5">
+        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-1.5rem)] max-w-3xl bg-[var(--savie-surface)] border border-slate-200 dark:border-slate-700 rounded-2xl p-4 shadow-xl">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-blue-700 dark:text-blue-400 mb-0.5">
                 <span>
                   {selectedBook.origin === 'personal_private'
                     ? 'Sách cá nhân riêng tư'
                     : selectedBook.genre}
                 </span>
-                <span>·</span>
-                <span>
-                  {selectedBook.coverSource === 'generated_auxiliary'
-                    ? 'Bìa minh họa SAVIE'
-                    : selectedBook.coverSource === 'user_uploaded'
-                      ? 'Bìa từ tệp tải lên'
-                      : 'Bìa minh họa tuyển chọn'}
-                </span>
+                {selectedBook.chapterCount ? (
+                  <>
+                    <span>·</span>
+                    <span>{selectedBook.chapterCount} chương</span>
+                  </>
+                ) : null}
                 {progressMap[selectedBook.bookKey]?.currentPage > 1 && (
                   <>
                     <span>·</span>
@@ -831,22 +939,43 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
                   </>
                 )}
               </div>
-              <h2 className="font-savie-serif text-base md:text-lg font-semibold text-slate-900 dark:text-white truncate">
+              <h2 className="font-savie-serif text-lg font-semibold text-slate-900 dark:text-white truncate">
                 {selectedBook.title}
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
-                {selectedBook.author} · Kéo để xoay 6 mặt · Cuộn hoặc chụm để thu phóng
+                {selectedBook.author}
+                {selectedBook.description ? ` — ${selectedBook.description}` : ''}
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {/* X Button: Return book back to exact shelf slot (State B -> State A) */}
+            <button
+              type="button"
+              onClick={() => onSelectBookKey(null)}
+              aria-label="Đóng và trả sách về vị trí cũ trên tủ"
+              title="Trả sách về tủ (X)"
+              className="shrink-0 w-10 h-10 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <BookStatusControls
+              book={selectedBook}
+              progress={progressMap[selectedBook.bookKey]}
+              onUpdateProgressMeta={onUpdateProgressMeta}
+              compact
+            />
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => {
                   inspectZoomRef.current = Math.max(-0.95, inspectZoomRef.current - 0.3);
                 }}
-                className="h-10 w-10 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                title="Phóng to sách"
+                className="h-9 w-9 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                title="Phóng to"
                 aria-label="Phóng to sách"
               >
                 <ZoomIn className="w-4 h-4" />
@@ -857,8 +986,8 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
                 onClick={() => {
                   inspectZoomRef.current = Math.min(1.25, inspectZoomRef.current + 0.3);
                 }}
-                className="h-10 w-10 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                title="Thu nhỏ sách"
+                className="h-9 w-9 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                title="Thu nhỏ"
                 aria-label="Thu nhỏ sách"
               >
                 <ZoomOut className="w-4 h-4" />
@@ -867,42 +996,47 @@ export const LibraryShelf3D: React.FC<LibraryShelf3DProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  inspectRotRef.current = { x: -0.05, y: 0.28 };
+                  inspectRotRef.current = { x: -0.05, y: 0.24 };
                   inspectZoomRef.current = 0;
                 }}
-                className="h-10 w-10 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                title="Xoay lại góc chuẩn"
-                aria-label="Xoay lại góc chuẩn"
+                className="h-9 w-9 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                title="Đặt lại góc nhìn"
+                aria-label="Đặt lại góc nhìn"
               >
                 <RotateCcw className="w-4 h-4" />
               </button>
 
-              <button
-                type="button"
-                onClick={() => onSelectBookKey(null)}
-                className="h-10 px-3 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <Undo2 className="w-4 h-4" />
-                <span>Trả về kệ</span>
-              </button>
+              {selectedBook.canDownload && (
+                <button
+                  type="button"
+                  disabled={downloading}
+                  onClick={() => void handleDownload(selectedBook)}
+                  className="h-9 px-3 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Tải về</span>
+                </button>
+              )}
 
               <button
                 type="button"
                 onClick={() => onOpenDetail(selectedBook)}
-                className="h-10 px-3 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="h-9 px-3 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
               >
-                <Info className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                <Info className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                 <span>Chi tiết</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => onStartReading(selectedBook)}
-                className="h-10 px-4 inline-flex items-center gap-1.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold"
-              >
-                <BookOpen className="w-4 h-4" />
-                <span>Đọc sách</span>
-              </button>
+              {selectedBook.canRead && (
+                <button
+                  type="button"
+                  onClick={() => onStartReading(selectedBook)}
+                  className="h-9 px-4 inline-flex items-center gap-1.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>Đọc sách</span>
+                </button>
+              )}
             </div>
           </div>
         </div>

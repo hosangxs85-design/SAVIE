@@ -27,8 +27,10 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({ c
   }, [preferences.themeMode, preferences.reduceMotion]);
 
   useEffect(() => {
-    if (!user?.id) return;
     let active = true;
+    const localScoped = loadLocalPreferences(user?.id ?? null);
+    setPreferences(localScoped);
+    if (!user?.id) return;
     void fetchUserPreferences(user.id).then((cloud) => {
       if (active) setPreferences(cloud);
     });

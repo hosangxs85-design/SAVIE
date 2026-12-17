@@ -1,9 +1,55 @@
 import { isSupabaseConfigured, requireSupabase, supabase } from '../lib/supabase';
 import { mapSupabaseError } from '../lib/errors';
-import type { BookFormat, CoverMaterialType, SavieBook, SavieChapter } from '../types/savie';
+import type {
+  BookFormat,
+  CoverMaterialType,
+  SavieBook,
+  SavieChapter,
+  SavieVerificationInfo,
+} from '../types/savie';
+
+function buildPersonalVerification(hasCover: boolean): SavieVerificationInfo {
+  return {
+    metadataStatus: 'verified',
+    coverStatus: hasCover ? 'verified' : 'unverified',
+    editionStatus: 'verified',
+    tocStatus: 'verified',
+    contentStatus: 'verified',
+    copyrightStatus: 'verified',
+    verificationSources: [
+      {
+        provider: 'User Upload',
+        url: '',
+        matchedBy: 'Tài liệu riêng tư do chủ sở hữu tải lên',
+        checkedAt: new Date().toISOString(),
+      },
+    ],
+    lastVerifiedAt: new Date().toISOString(),
+  };
+}
 
 const DB_NAME = 'savie-personal-db-v2';
 const STORE_NAME = 'personal-books';
+
+export function validateBookBinaryHeader(
+  buffer: ArrayBuffer,
+  format: 'pdf' | 'epub'
+): boolean {
+  if (buffer.byteLength < 8) return false;
+  const bytes = new Uint8Array(buffer.slice(0, 8));
+  if (format === 'pdf') {
+    // %PDF-
+    return (
+      bytes[0] === 0x25 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x44 &&
+      bytes[3] === 0x46 &&
+      bytes[4] === 0x2d
+    );
+  }
+  // ZIP magic signature PK\x03\x04 for EPUB container
+  return bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+}
 
 interface LocalPersonalRecord {
   id: string;
@@ -64,22 +110,26 @@ async function deleteLocalPersonalRecord(id: string): Promise<void> {
   });
 }
 
-export async function loadLocalPersonalBooks(): Promise<SavieBook[]> {
+export async function loadLocalPersonalBooks(ownerId: string | null = null): Promise<SavieBook[]> {
   try {
     const db = await openLocalDb();
-    const records: LocalPersonalRecord[] = await new Promise((resolve, reject) => {
+    const allRecords: LocalPersonalRecord[] = await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const req = tx.objectStore(STORE_NAME).getAll();
       req.onsuccess = () => resolve((req.result as LocalPersonalRecord[]) || []);
       req.onerror = () => reject(req.error);
     });
-    records.sort((a, b) => b.createdAt - a.createdAt);
+    const records = allRecords
+      .filter((rec) => (rec.ownerId ?? null) === ownerId)
+      .sort((a, b) => b.createdAt - a.createdAt);
     return records.map((rec) => ({
       id: rec.id,
       bookKey: rec.bookKey,
       origin: 'personal_private',
       dataSource: 'local_device',
       ownerId: rec.ownerId,
+      contentDistributionKind: 'personal_file',
+      verification: buildPersonalVerification(Boolean(rec.coverDataUrl)),
       title: rec.title,
       subtitle: `${rec.format.toUpperCase()} cá nhân · ${rec.pageCount} trang`,
       author: rec.author,
@@ -146,6 +196,8 @@ export async function fetchCloudPersonalBooks(userId: string): Promise<SavieBook
         origin: 'personal_private',
         dataSource: 'supabase_db',
         ownerId: row.owner_id,
+        contentDistributionKind: 'personal_file',
+        verification: buildPersonalVerification(Boolean(signedCoverUrl)),
         title: row.title,
         subtitle: `${row.format.toUpperCase()} cá nhân · ${row.page_count} trang`,
         author: row.author,
@@ -198,6 +250,12 @@ export async function uploadPersonalBook(params: {
   coverDataUrl?: string | null;
   chapters?: SavieChapter[];
 }): Promise<SavieBook> {
+  if (!validateBookBinaryHeader(params.buffer, params.format)) {
+    throw new Error(
+      `Nội dung tệp không khớp định dạng ${params.format.toUpperCase()} hợp lệ.`
+    );
+  }
+
   const thicknessMm = Math.max(16, Math.min(44, Math.round(14 + params.pageCount / 14)));
   const primaryColor = params.format === 'pdf' ? '#1D4ED8' : '#0F4C81';
   const secondaryColor = '#F8FAFC';
@@ -205,9 +263,17 @@ export async function uploadPersonalBook(params: {
   // Cloud private storage + PostgreSQL when authenticated and configured
   if (params.userId && isSupabaseConfigured && supabase) {
     const client = requireSupabase();
+    const {
+      data: { user: authUser },
+      error: authErr,
+    } = await client.auth.getUser();
+    if (authErr || !authUser) {
+      throw new Error('Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại để tải sách lên đám mây.');
+    }
+    const verifiedOwnerId = authUser.id;
     const bookId = crypto.randomUUID();
     const ext = params.format;
-    const filePath = `${params.userId}/${bookId}/source.${ext}`;
+    const filePath = `${verifiedOwnerId}/${bookId}/source.${ext}`;
 
     const { error: uploadError } = await client.storage
       .from('private-personal-books')
@@ -222,7 +288,7 @@ export async function uploadPersonalBook(params: {
 
     let coverPath: string | null = null;
     if (params.coverBlob) {
-      const candidateCoverPath = `${params.userId}/${bookId}/cover.jpg`;
+      const candidateCoverPath = `${verifiedOwnerId}/${bookId}/cover.jpg`;
       const { error: coverErr } = await client.storage
         .from('private-personal-books')
         .upload(candidateCoverPath, params.coverBlob, {
@@ -236,7 +302,7 @@ export async function uploadPersonalBook(params: {
       .from('personal_books')
       .insert({
         id: bookId,
-        owner_id: params.userId,
+        owner_id: verifiedOwnerId,
         title: params.title,
         author: params.author || 'Tài liệu cá nhân',
         genre: params.genre || (ext === 'pdf' ? 'PDF cá nhân' : 'EPUB cá nhân'),
@@ -255,7 +321,7 @@ export async function uploadPersonalBook(params: {
         cover_material: ext === 'epub' ? 'linen' : 'matte-paper',
         storage_path: filePath,
         cover_storage_path: coverPath,
-        cover_source: coverPath ? 'user_uploaded' : 'generated_auxiliary',
+        cover_source: coverPath ? 'user_uploaded' : 'unverified_placeholder',
         visibility: 'private',
         share_enabled: false,
         can_read: true,
@@ -276,6 +342,8 @@ export async function uploadPersonalBook(params: {
       origin: 'personal_private',
       dataSource: 'supabase_db',
       ownerId: inserted.owner_id,
+      contentDistributionKind: 'personal_file',
+      verification: buildPersonalVerification(Boolean(params.coverDataUrl || coverPath)),
       title: inserted.title,
       subtitle: `${ext.toUpperCase()} cá nhân · ${inserted.page_count} trang`,
       author: inserted.author,
@@ -348,6 +416,8 @@ export async function uploadPersonalBook(params: {
     origin: 'personal_private',
     dataSource: 'local_device',
     ownerId: null,
+    contentDistributionKind: 'personal_file',
+    verification: buildPersonalVerification(Boolean(rec.coverDataUrl)),
     title: rec.title,
     subtitle: `${rec.format.toUpperCase()} cục bộ · ${rec.pageCount} trang`,
     author: rec.author,
@@ -423,6 +493,13 @@ export async function downloadAuthorizedPersonalBook(book: SavieBook): Promise<v
 export async function deletePersonalBook(book: SavieBook): Promise<void> {
   if (book.dataSource === 'supabase_db' && isSupabaseConfigured && supabase) {
     const client = requireSupabase();
+    const {
+      data: { user: authUser },
+      error: authErr,
+    } = await client.auth.getUser();
+    if (authErr || !authUser) {
+      throw new Error('Phiên đăng nhập không hợp lệ để xóa sách riêng tư.');
+    }
     if (book.storagePath) {
       const folderPrefix = book.storagePath.split('/').slice(0, 2).join('/');
       const { data: listed } = await client.storage.from('private-personal-books').list(folderPrefix);
@@ -431,7 +508,11 @@ export async function deletePersonalBook(book: SavieBook): Promise<void> {
         await client.storage.from('private-personal-books').remove(targets);
       }
     }
-    const { error } = await client.from('personal_books').delete().eq('id', book.id);
+    const { error } = await client
+      .from('personal_books')
+      .delete()
+      .eq('id', book.id)
+      .eq('owner_id', authUser.id);
     if (error) {
       throw new Error(mapSupabaseError(error, 'Không thể xóa sách cá nhân.'));
     }

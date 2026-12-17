@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import type { CoverMaterialType, SavieBook } from '../types/savie';
+import type { CoverMaterialType, ReadingStatus, SavieBook } from '../types/savie';
 import { createBookTextureSet, type BookTextureSet } from './bookCoverTextures';
+import { getSpineStatusTexture } from './spineBadgeTextures';
 
 export interface BuiltBookModel {
   group: THREE.Group;
@@ -8,6 +9,7 @@ export interface BuiltBookModel {
   height: number;
   thickness: number;
   textures: BookTextureSet;
+  setSpineStatusBadge: (status: ReadingStatus, isFavorite: boolean) => void;
   dispose: () => void;
 }
 
@@ -31,19 +33,10 @@ function getMaterialParams(coverMaterial: CoverMaterialType): {
 }
 
 /**
- * Builds a multi-part 3D hardcover book model with:
- * - Front cover board with slight overhang
- * - Back cover board with slight overhang
- * - Curved/beveled spine hinge with French groove
- * - Recessed paper page block showing fore-edge, top edge, and bottom edge striations
- * - Top and bottom cloth headbands
- *
+ * Builds a multi-part 3D hardcover book model with dynamic spine status badge support.
  * Orientation convention in local coordinates:
- * - Width (cover horizontal) along X: [-width/2, +width/2]
- * - Height (book vertical) along Y: [-height/2, +height/2]
- * - Thickness along Z: [-thickness/2, +thickness/2]
- *   Note: Front cover faces +Z, Back cover faces -Z, Spine at -X, Fore-edge at +X.
- *   When standing on the bookshelf with spine facing viewer, rotate Y by +Math.PI/2!
+ * - Front cover faces +Z, Back cover faces -Z, Spine at -X, Fore-edge at +X.
+ * - When standing on the bookshelf with spine facing viewer, rotate Y by +Math.PI/2.
  */
 export function buildSavieBookMesh(
   book: SavieBook,
@@ -52,10 +45,8 @@ export function buildSavieBookMesh(
   const scale = options?.scale ?? 1;
   const maxAnisotropy = options?.maxAnisotropy ?? 4;
 
-  // Real physical proportions scaled into Three.js world units (1 unit ~ 10 cm)
   const height = 2.08 * scale;
   const width = 1.44 * scale;
-  // Convert thicknessMm (16mm..44mm) to world thickness (0.19..0.46)
   const thickness = THREE.MathUtils.clamp(book.thicknessMm / 95, 0.17, 0.48) * scale;
 
   const boardThick = 0.026 * scale;
@@ -65,7 +56,15 @@ export function buildSavieBookMesh(
   const pageBlockDepth = Math.max(0.11 * scale, thickness - boardThick * 2);
 
   const textures = createBookTextureSet(book, maxAnisotropy);
-  const matProps = getMaterialParams(book.coverMaterial);
+  const baseMat = getMaterialParams(book.coverMaterial);
+  const matProps = book.hasEmbossOrFoilData
+    ? {
+        roughness: Math.max(0.2, baseMat.roughness - 0.14),
+        metalness: Math.min(0.18, baseMat.metalness + 0.12),
+        bumpScale: Math.max(0.004, baseMat.bumpScale),
+        clearcoat: Math.min(0.6, baseMat.clearcoat + 0.25),
+      }
+    : baseMat;
 
   const group = new THREE.Group();
   group.name = `book-${book.bookKey}`;
@@ -132,12 +131,12 @@ export function buildSavieBookMesh(
   const coverBoardGeo = new THREE.BoxGeometry(width, height, boardThick);
   geometries.push(coverBoardGeo);
   const frontMesh = new THREE.Mesh(coverBoardGeo, [
-    boardEdgeMat, // +X
-    boardEdgeMat, // -X
-    boardEdgeMat, // +Y
-    boardEdgeMat, // -Y
-    frontMat,     // +Z (Front cover art)
-    paperPlainMat,// -Z (Inner endpaper)
+    boardEdgeMat,
+    boardEdgeMat,
+    boardEdgeMat,
+    boardEdgeMat,
+    frontMat,
+    paperPlainMat,
   ]);
   frontMesh.position.set(0, 0, thickness / 2 - boardThick / 2);
   frontMesh.castShadow = true;
@@ -150,47 +149,69 @@ export function buildSavieBookMesh(
     boardEdgeMat,
     boardEdgeMat,
     boardEdgeMat,
-    paperPlainMat, // +Z (Inner endpaper)
-    backMat,       // -Z (Back cover)
+    paperPlainMat,
+    backMat,
   ]);
   backMesh.position.set(0, 0, -thickness / 2 + boardThick / 2);
   backMesh.castShadow = true;
   backMesh.receiveShadow = true;
   group.add(backMesh);
 
-  // 3. Spine wrap (-X) with subtle rounded outer profile
+  // 3. Spine wrap (-X)
   const spineGeo = new THREE.BoxGeometry(boardThick * 1.18, height, thickness);
   geometries.push(spineGeo);
   const spineMesh = new THREE.Mesh(spineGeo, [
-    boardEdgeMat, // +X inner
-    spineMat,     // -X outer spine artwork
-    boardEdgeMat, // +Y
-    boardEdgeMat, // -Y
-    boardEdgeMat, // +Z
-    boardEdgeMat, // -Z
+    boardEdgeMat,
+    spineMat,
+    boardEdgeMat,
+    boardEdgeMat,
+    boardEdgeMat,
+    boardEdgeMat,
   ]);
   spineMesh.position.set(-width / 2 - boardThick * 0.42, 0, 0);
   spineMesh.castShadow = true;
   spineMesh.receiveShadow = true;
   group.add(spineMesh);
 
-  // 4. Recessed Page Block (6-face box inset from covers)
+  // 3b. Dynamic Spine Status Overlay Badge (never permanently baked into covers)
+  const badgeSizeW = Math.min(thickness * 0.92, 0.24 * scale);
+  const badgeSizeH = badgeSizeW * 1.5;
+  const badgeGeo = new THREE.PlaneGeometry(badgeSizeW, badgeSizeH);
+  geometries.push(badgeGeo);
+  const badgeMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    depthWrite: false,
+    toneMapped: false,
+  });
+  materials.push(badgeMat);
+  const badgeMesh = new THREE.Mesh(badgeGeo, badgeMat);
+  // Placed flush on outer -X spine surface facing -X
+  badgeMesh.position.set(
+    -width / 2 - boardThick * 1.03,
+    height * 0.36,
+    0
+  );
+  badgeMesh.rotation.y = -Math.PI / 2;
+  badgeMesh.visible = false;
+  group.add(badgeMesh);
+
+  // 4. Recessed Page Block
   const pageBlockGeo = new THREE.BoxGeometry(pageBlockWidth, pageBlockHeight, pageBlockDepth);
   geometries.push(pageBlockGeo);
   const pageBlockMesh = new THREE.Mesh(pageBlockGeo, [
-    paperForeMat,      // +X fore-edge striations
-    paperPlainMat,     // -X spine side
-    paperTopBottomMat, // +Y top paper edge
-    paperTopBottomMat, // -Y bottom paper edge
-    paperPlainMat,     // +Z
-    paperPlainMat,     // -Z
+    paperForeMat,
+    paperPlainMat,
+    paperTopBottomMat,
+    paperTopBottomMat,
+    paperPlainMat,
+    paperPlainMat,
   ]);
   pageBlockMesh.position.set(-overhang * 0.38, 0, 0);
   pageBlockMesh.castShadow = true;
   pageBlockMesh.receiveShadow = true;
   group.add(pageBlockMesh);
 
-  // 5. Top & Bottom Headbands (fabric binding accent at spine head/tail)
+  // 5. Top & Bottom Headbands
   const headbandGeo = new THREE.BoxGeometry(boardThick * 1.4, 0.025 * scale, pageBlockDepth * 0.92);
   geometries.push(headbandGeo);
   const headbandMat = new THREE.MeshStandardMaterial({
@@ -212,12 +233,27 @@ export function buildSavieBookMesh(
     obj.userData.bookKey = book.bookKey;
   });
 
+  const setSpineStatusBadge = (status: ReadingStatus, isFavorite: boolean) => {
+    const tex = getSpineStatusTexture(status, isFavorite);
+    if (!tex) {
+      badgeMesh.visible = false;
+      badgeMat.map = null;
+      return;
+    }
+    if (badgeMat.map !== tex) {
+      badgeMat.map = tex;
+      badgeMat.needsUpdate = true;
+    }
+    badgeMesh.visible = true;
+  };
+
   return {
     group,
     width: width + boardThick,
     height,
     thickness,
     textures,
+    setSpineStatusBadge,
     dispose: () => {
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());

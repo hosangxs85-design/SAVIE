@@ -1,14 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft,
   Bookmark,
   BookMarked,
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
+  Eye,
+  EyeOff,
   Highlighter,
   List,
+  Moon,
+  Search,
   SlidersHorizontal,
+  Sun,
   Trash2,
   X,
 } from 'lucide-react';
@@ -17,6 +22,10 @@ import { usePreferences } from '../../context/PreferencesContext';
 import { useToast } from '../../context/ToastContext';
 import { parseEpubBuffer } from '../../engines/epubEngine';
 import { SaviePdfEngine } from '../../engines/pdfEngine';
+import { isSafeHttpUrl } from '../../lib/errors';
+import { normalizeVietnamese } from '../../lib/vietnamese';
+import { importGutenbergBook } from '../../services/bookIntelligenceService';
+import { fetchAuthorizedEditionChapters } from '../../services/bookService';
 import { fetchPrivateBookBuffer } from '../../services/personalBookService';
 import {
   addBookBookmark,
@@ -52,8 +61,10 @@ interface SavieReader3DProps {
 
 interface TextPageItem {
   chapterIdx: number;
+  partTitle?: string;
   chapterTitle: string;
   paragraphs: string[];
+  footnotes: string[];
 }
 
 const SPACE_BACKGROUNDS: Record<
@@ -138,11 +149,18 @@ function paginateTextChapters(
   const pages: TextPageItem[] = [];
 
   chapters.forEach((ch, chapterIdx) => {
+    const chPages: TextPageItem[] = [];
     let bucket: string[] = [];
     let count = 0;
     for (const para of ch.content) {
       if (count + para.length > charsPerPage && bucket.length > 0) {
-        pages.push({ chapterIdx, chapterTitle: ch.title, paragraphs: bucket });
+        chPages.push({
+          chapterIdx,
+          partTitle: ch.partTitle,
+          chapterTitle: ch.title,
+          paragraphs: bucket,
+          footnotes: [],
+        });
         bucket = [para];
         count = para.length;
       } else {
@@ -151,15 +169,23 @@ function paginateTextChapters(
       }
     }
     if (bucket.length > 0) {
-      pages.push({ chapterIdx, chapterTitle: ch.title, paragraphs: bucket });
+      chPages.push({
+        chapterIdx,
+        partTitle: ch.partTitle,
+        chapterTitle: ch.title,
+        paragraphs: bucket,
+        footnotes: Array.isArray(ch.footnotes) ? ch.footnotes : [],
+      });
     }
+    pages.push(...chPages);
   });
 
   if (pages.length === 0) {
     pages.push({
       chapterIdx: 0,
-      chapterTitle: 'Nội dung',
-      paragraphs: ['Chưa có nội dung văn bản cho tài liệu này.'],
+      chapterTitle: 'Thông tin tác phẩm',
+      paragraphs: ['Chưa có toàn văn hợp pháp theo chương cho tác phẩm này.'],
+      footnotes: [],
     });
   }
   return pages;
@@ -195,9 +221,10 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
   const { preferences, updatePreferences } = usePreferences();
   const { showToast } = useToast();
 
-  // Cover opening animation stage
+  // Cover opening & book closing animation stage
   const [coverOpened, setCoverOpened] = useState(false);
   const [coverSwinging, setCoverSwinging] = useState(false);
+  const [closingBook, setClosingBook] = useState(false);
 
   // Viewport & Spread calculation
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
@@ -216,12 +243,19 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
   }, [preferences.readerSpreadMode, viewportWidth]);
 
   // Content Engine state
+  const needsRemoteChapterLoad =
+    book.format === 'chapters' &&
+    book.chapters.length === 0 &&
+    Boolean(book.gutenbergId || (book.dataSource === 'supabase_db' && book.selectedEditionId));
   const [loadingContent, setLoadingContent] = useState<boolean>(
-    book.format === 'pdf' || (book.format === 'epub' && book.chapters.length === 0)
+    book.format === 'pdf' ||
+      (book.format === 'epub' && book.chapters.length === 0) ||
+      needsRemoteChapterLoad
   );
   const [loadError, setLoadError] = useState<string | null>(null);
   const [resolvedChapters, setResolvedChapters] = useState<SavieChapter[]>(book.chapters);
   const [pdfPageCount, setPdfPageCount] = useState<number>(book.pageCount || 1);
+  const [inBookQuery, setInBookQuery] = useState<string>('');
   const pdfEngineRef = useRef<SaviePdfEngine | null>(null);
 
   const leftCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -264,8 +298,9 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
     return leftPageNum + 1 <= totalPages ? leftPageNum + 1 : null;
   }, [isSinglePage, leftPageNum, totalPages]);
 
-  // Drawers & Popovers
+  // Drawers & Popovers & Distraction-free reading mode
   const [drawer, setDrawer] = useState<'none' | 'toc' | 'bookmarks' | 'settings'>('none');
+  const [focusMode, setFocusMode] = useState(false);
   const [bookmarks, setBookmarks] = useState<SavieBookmark[]>([]);
   const [highlights, setHighlights] = useState<SavieHighlight[]>([]);
   const [selectionPopup, setSelectionPopup] = useState<{
@@ -289,13 +324,72 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
     void loadBookHighlights(user?.id ?? null, book.bookKey).then(setHighlights);
   }, [book.bookKey, user?.id]);
 
-  // Load PDF or EPUB source binary
+  // Load PDF, EPUB, Project Gutenberg Public Domain, or Supabase Edition Chapters
   useEffect(() => {
     let active = true;
 
     const initBookSource = async () => {
       if (book.format === 'chapters') {
-        setResolvedChapters(book.chapters);
+        if (!book.canRead) {
+          setLoadError(
+            'Tác phẩm này thuộc diện bảo hộ bản quyền. SAVIE chỉ cung cấp thông tin thư mục xác thực và không sử dụng tóm tắt làm chương sách.'
+          );
+          setLoadingContent(false);
+          return;
+        }
+        if (book.chapters.length > 0) {
+          setResolvedChapters(book.chapters);
+          setLoadingContent(false);
+          return;
+        }
+        if (book.gutenbergId) {
+          setLoadingContent(true);
+          setLoadError(null);
+          try {
+            const imported = await importGutenbergBook(
+              book.gutenbergId,
+              book.legalSourceUrl || undefined
+            );
+            if (!active) return;
+            if (imported.chapters.length === 0) {
+              setLoadError('Không tìm thấy chương hợp lệ trong bản toàn văn Project Gutenberg.');
+            } else {
+              setResolvedChapters(imported.chapters);
+            }
+          } catch (err) {
+            if (!active) return;
+            setLoadError(
+              err instanceof Error
+                ? err.message
+                : 'Không thể tải toàn văn hợp pháp từ Project Gutenberg.'
+            );
+          } finally {
+            if (active) setLoadingContent(false);
+          }
+          return;
+        }
+        if (book.dataSource === 'supabase_db' && book.selectedEditionId) {
+          setLoadingContent(true);
+          setLoadError(null);
+          try {
+            const dbChapters = await fetchAuthorizedEditionChapters(book.selectedEditionId);
+            if (!active) return;
+            if (dbChapters.length === 0) {
+              setLoadError('Ấn bản này chưa có chương nguyên tác được nạp trong cơ sở dữ liệu.');
+            } else {
+              setResolvedChapters(dbChapters);
+            }
+          } catch (err) {
+            if (!active) return;
+            setLoadError(
+              err instanceof Error ? err.message : 'Không thể nạp chương từ cơ sở dữ liệu.'
+            );
+          } finally {
+            if (active) setLoadingContent(false);
+          }
+          return;
+        }
+        setResolvedChapters([]);
         setLoadingContent(false);
         return;
       }
@@ -454,12 +548,24 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
     ]
   );
 
+  const handleCloseWithAnimation = useCallback(() => {
+    if (closingBook) return;
+    if (coverOpened && !preferences.reduceMotion) {
+      setClosingBook(true);
+      window.setTimeout(() => {
+        onClose();
+      }, 240);
+    } else {
+      onClose();
+    }
+  }, [closingBook, coverOpened, onClose, preferences.reduceMotion]);
+
   // Keyboard navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (drawer !== 'none') setDrawer('none');
-        else onClose();
+        else handleCloseWithAnimation();
         return;
       }
       if (e.key === 'ArrowRight') triggerTurn('next');
@@ -467,7 +573,7 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [drawer, onClose, triggerTurn]);
+  }, [drawer, handleCloseWithAnimation, triggerTurn]);
 
   // Interactive Drag-to-Flip & Mobile Swipe handlers
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -586,6 +692,41 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
     }
   };
 
+  const inBookSearchResults = useMemo(() => {
+    const q = normalizeVietnamese(inBookQuery);
+    if (!q || q.length < 2 || book.format === 'pdf') return [];
+    const hits: Array<{ pageNumber: number; chapterTitle: string; snippet: string }> = [];
+    for (let i = 0; i < textPages.length; i++) {
+      const page = textPages[i];
+      for (const p of page.paragraphs) {
+        if (normalizeVietnamese(p).includes(q)) {
+          hits.push({
+            pageNumber: i + 1,
+            chapterTitle: page.chapterTitle,
+            snippet: p.slice(0, 150) + (p.length > 150 ? '…' : ''),
+          });
+          break;
+        }
+      }
+      if (hits.length >= 25) break;
+    }
+    return hits;
+  }, [book.format, inBookQuery, textPages]);
+
+  const leftData = textPages[leftPageNum - 1];
+  const rightData = rightPageNum ? textPages[rightPageNum - 1] : null;
+  const activeChapterIdx = leftData?.chapterIdx ?? 0;
+
+  const jumpToChapterOffset = (delta: number) => {
+    if (book.format === 'pdf' || resolvedChapters.length === 0) return;
+    const nextIdx = Math.max(0, Math.min(resolvedChapters.length - 1, activeChapterIdx + delta));
+    const pageIdx = textPages.findIndex((tp) => tp.chapterIdx === nextIdx);
+    if (pageIdx >= 0) {
+      setCurrentPage(pageIdx + 1);
+      setCoverOpened(true);
+    }
+  };
+
   const spaceStyle = SPACE_BACKGROUNDS[preferences.readerSpaceBg] || SPACE_BACKGROUNDS['savie-navy'];
   const paperStyle = PAPER_SURFACES[preferences.readerPaperBg] || PAPER_SURFACES.ivory;
   const fontFamilyCss =
@@ -595,87 +736,135 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
         ? 'var(--savie-sans)'
         : 'var(--savie-lora)';
 
-  const leftData = textPages[leftPageNum - 1];
-  const rightData = rightPageNum ? textPages[rightPageNum - 1] : null;
   const progressPct = Math.min(100, Math.round((leftPageNum / totalPages) * 100));
 
   return (
     <div
       className={`fixed inset-0 z-50 flex flex-col ${spaceStyle.bgClass} ${spaceStyle.textClass} transition-colors duration-300 select-none`}
     >
-      {/* Minimal Studio Reader Top Bar */}
-      <header className="h-14 px-3 md:px-6 flex items-center justify-between gap-3 border-b border-black/10 dark:border-white/10 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="h-10 px-3 rounded-xl bg-black/10 hover:bg-black/20 dark:bg-white/10 dark:hover:bg-white/20 inline-flex items-center gap-1.5 text-xs font-semibold shrink-0"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            <span className="hidden sm:inline">Đóng sách</span>
-          </button>
-          <div className="min-w-0">
-            <h1 className="font-savie-serif text-sm md:text-base font-semibold truncate">
-              {book.title}
-            </h1>
-            <p className="text-[11px] opacity-75 truncate">
-              {book.author} · {book.format.toUpperCase()}
-            </p>
+      {/* Minimal Studio Reader Top Bar (hidden during distraction-free focus mode) */}
+      {!focusMode || loadingContent || loadError ? (
+        <header className="h-14 px-3 md:px-6 flex items-center justify-between gap-3 border-b border-black/10 dark:border-white/10 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={handleCloseWithAnimation}
+              aria-label="Đóng sách"
+              title="Đóng sách (X)"
+              className="h-10 px-3 rounded-xl bg-black/10 hover:bg-black/20 dark:bg-white/10 dark:hover:bg-white/20 inline-flex items-center gap-1.5 text-xs font-semibold shrink-0"
+            >
+              <X className="w-4 h-4" />
+              <span className="hidden sm:inline">Đóng sách</span>
+            </button>
+            <div className="min-w-0">
+              <h1 className="font-savie-serif text-sm md:text-base font-semibold truncate">
+                {book.title}
+              </h1>
+              <p className="text-[11px] opacity-75 truncate">
+                {book.author} · {book.format.toUpperCase()}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setDrawer((d) => (d === 'toc' ? 'none' : 'toc'))}
-            className={`h-10 w-10 md:w-auto md:px-3 rounded-xl inline-flex items-center justify-center gap-1.5 text-xs font-medium ${
-              drawer === 'toc' ? 'bg-blue-700 text-white' : 'bg-black/10 dark:bg-white/10'
-            }`}
-            title="Mục lục & Nhảy trang"
-            aria-label="Mục lục"
-          >
-            <List className="w-4 h-4" />
-            <span className="hidden md:inline">Mục lục</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                updatePreferences({
+                  readerPaperBg: preferences.readerPaperBg === 'charcoal' ? 'ivory' : 'charcoal',
+                  readerSpaceBg: preferences.readerPaperBg === 'charcoal' ? 'savie-navy' : 'night-ink',
+                })
+              }
+              className="h-10 w-10 rounded-xl inline-flex items-center justify-center bg-black/10 dark:bg-white/10"
+              title="Chuyển nhanh chế độ Sáng / Tối"
+              aria-label="Chuyển sáng tối"
+            >
+              {preferences.readerPaperBg === 'charcoal' ? (
+                <Sun className="w-4 h-4 text-amber-300" />
+              ) : (
+                <Moon className="w-4 h-4" />
+              )}
+            </button>
 
-          <button
-            type="button"
-            onClick={() => void handleToggleBookmark()}
-            className={`h-10 w-10 rounded-xl inline-flex items-center justify-center ${
-              currentPageBookmarked ? 'bg-amber-500 text-white' : 'bg-black/10 dark:bg-white/10'
-            }`}
-            title={currentPageBookmarked ? 'Gỡ dấu trang' : 'Đánh dấu trang này'}
-            aria-label="Đánh dấu trang"
-          >
-            <Bookmark className="w-4 h-4" />
-          </button>
+            <button
+              type="button"
+              onClick={() => setDrawer((d) => (d === 'toc' ? 'none' : 'toc'))}
+              className={`h-10 w-10 md:w-auto md:px-3 rounded-xl inline-flex items-center justify-center gap-1.5 text-xs font-medium ${
+                drawer === 'toc' ? 'bg-blue-700 text-white' : 'bg-black/10 dark:bg-white/10'
+              }`}
+              title="Mục lục & Tìm trong sách"
+              aria-label="Mục lục"
+            >
+              <List className="w-4 h-4" />
+              <span className="hidden md:inline">Mục lục &amp; Tìm</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setDrawer((d) => (d === 'bookmarks' ? 'none' : 'bookmarks'))}
-            className={`h-10 w-10 rounded-xl inline-flex items-center justify-center ${
-              drawer === 'bookmarks' ? 'bg-blue-700 text-white' : 'bg-black/10 dark:bg-white/10'
-            }`}
-            title="Dấu trang & Tô sáng"
-            aria-label="Dấu trang và tô sáng"
-          >
-            <BookMarked className="w-4 h-4" />
-          </button>
+            <button
+              type="button"
+              onClick={() => void handleToggleBookmark()}
+              className={`h-10 w-10 rounded-xl inline-flex items-center justify-center ${
+                currentPageBookmarked ? 'bg-amber-500 text-white' : 'bg-black/10 dark:bg-white/10'
+              }`}
+              title={currentPageBookmarked ? 'Gỡ dấu trang' : 'Đánh dấu trang này'}
+              aria-label="Đánh dấu trang"
+            >
+              <Bookmark className="w-4 h-4" />
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setDrawer((d) => (d === 'settings' ? 'none' : 'settings'))}
-            className={`h-10 w-10 md:w-auto md:px-3 rounded-xl inline-flex items-center justify-center gap-1.5 text-xs font-medium ${
-              drawer === 'settings' ? 'bg-blue-700 text-white' : 'bg-black/10 dark:bg-white/10'
-            }`}
-            title="Tùy chỉnh không gian đọc"
-            aria-label="Cài đặt đọc sách"
-          >
-            <SlidersHorizontal className="w-4 h-4" />
-            <span className="hidden md:inline">Tùy chỉnh</span>
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={() => setDrawer((d) => (d === 'bookmarks' ? 'none' : 'bookmarks'))}
+              className={`h-10 w-10 rounded-xl inline-flex items-center justify-center ${
+                drawer === 'bookmarks' ? 'bg-blue-700 text-white' : 'bg-black/10 dark:bg-white/10'
+              }`}
+              title="Dấu trang & Tô sáng"
+              aria-label="Dấu trang và tô sáng"
+            >
+              <BookMarked className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDrawer((d) => (d === 'settings' ? 'none' : 'settings'))}
+              className={`h-10 w-10 md:w-auto md:px-3 rounded-xl inline-flex items-center justify-center gap-1.5 text-xs font-medium ${
+                drawer === 'settings' ? 'bg-blue-700 text-white' : 'bg-black/10 dark:bg-white/10'
+              }`}
+              title="Tùy chỉnh cỡ chữ, khoảng cách dòng & giấy"
+              aria-label="Cài đặt đọc sách"
+            >
+              <SlidersHorizontal className="w-4 h-4" />
+              <span className="hidden md:inline">Tùy chỉnh</span>
+            </button>
+
+            {coverOpened && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawer('none');
+                  setFocusMode(true);
+                }}
+                className="h-10 w-10 md:w-auto md:px-3 rounded-xl bg-black/10 hover:bg-black/20 dark:bg-white/10 dark:hover:bg-white/20 inline-flex items-center justify-center gap-1.5 text-xs font-medium"
+                title="Ẩn thanh công cụ để tập trung đọc"
+                aria-label="Ẩn thanh công cụ"
+              >
+                <EyeOff className="w-4 h-4" />
+                <span className="hidden lg:inline">Ẩn thanh</span>
+              </button>
+            )}
+          </div>
+        </header>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setFocusMode(false)}
+          className="fixed top-3 right-3 z-50 h-10 px-3 rounded-xl bg-slate-900/80 hover:bg-slate-900 text-white border border-white/15 shadow-lg inline-flex items-center gap-1.5 text-xs font-medium"
+          title="Hiện lại thanh công cụ"
+          aria-label="Hiện thanh công cụ"
+        >
+          <Eye className="w-4 h-4" />
+          <span>Hiện thanh công cụ</span>
+        </button>
+      )}
 
       {/* Main Centered 3D Book Stage */}
       <main
@@ -693,22 +882,37 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
             <p className="text-xs text-slate-500 mt-1">
               {book.format === 'pdf'
                 ? 'Đang nạp bộ dựng trang PDF nguyên bản.'
-                : 'Đang giải nén các chương sách EPUB.'}
+                : book.gutenbergId
+                  ? 'Đang tải và tách chương toàn văn hợp pháp từ Project Gutenberg.'
+                  : 'Đang giải nén các chương sách.'}
             </p>
           </div>
         ) : loadError ? (
-          <div className="bg-[var(--savie-surface)] text-slate-900 dark:text-white border border-red-200 dark:border-red-900 rounded-2xl p-6 text-center max-w-md shadow-xl">
-            <p className="font-savie-serif text-lg font-semibold text-red-700 dark:text-red-400 mb-1.5">
+          <div className="bg-[var(--savie-surface)] text-slate-900 dark:text-white border border-red-200 dark:border-red-900 rounded-2xl p-6 text-center max-w-md shadow-xl space-y-3">
+            <p className="font-savie-serif text-lg font-semibold text-red-700 dark:text-red-400">
               Không thể mở nội dung sách
             </p>
-            <p className="text-xs text-slate-600 dark:text-slate-300 mb-4">{loadError}</p>
-            <button
-              type="button"
-              onClick={onClose}
-              className="h-10 px-5 rounded-xl bg-blue-700 text-white text-xs font-semibold"
-            >
-              Quay lại
-            </button>
+            <p className="text-xs text-slate-600 dark:text-slate-300">{loadError}</p>
+            <div className="flex items-center justify-center gap-2 pt-1">
+              {book.legalSourceUrl && isSafeHttpUrl(book.legalSourceUrl) && (
+                <a
+                  href={book.legalSourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="h-10 px-4 rounded-xl border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Nguồn xuất bản gốc</span>
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-10 px-5 rounded-xl bg-blue-700 text-white text-xs font-semibold"
+              >
+                Quay lại
+              </button>
+            </div>
           </div>
         ) : !coverOpened ? (
           /* Stage 1: 3D Closed Front Cover Entry Screen */
@@ -778,7 +982,11 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
           </div>
         ) : (
           /* Stage 2: 3D Open Hardcover Book Spread */
-          <div className="relative w-full max-w-[1140px] h-full max-h-[760px] flex items-center justify-center">
+          <div
+            className={`relative w-full max-w-[1140px] h-full max-h-[760px] flex items-center justify-center transition-all duration-200 ${
+              closingBook ? 'scale-95 opacity-0' : 'scale-100 opacity-100'
+            }`}
+          >
             {/* Outer Hardcover Binding Frame */}
             <div
               className="relative w-full h-full rounded-2xl p-2 sm:p-3.5 shadow-[0_30px_80px_rgba(0,0,0,0.45)] flex items-stretch savie-book-shell"
@@ -820,6 +1028,7 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
                         className="text-[11px] uppercase tracking-wider font-semibold mb-4"
                         style={{ color: paperStyle.mutedHex }}
                       >
+                        {leftData?.partTitle ? `${leftData.partTitle} · ` : ''}
                         {leftData?.chapterTitle}
                       </div>
                       <div
@@ -836,6 +1045,16 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
                           </p>
                         ))}
                       </div>
+                      {leftData && leftData.footnotes.length > 0 && (
+                        <div className="mt-6 pt-3 border-t border-black/15 space-y-1 text-xs opacity-80">
+                          <p className="font-semibold uppercase tracking-wider text-[10px]">
+                            Chú thích
+                          </p>
+                          {leftData.footnotes.map((fn, i) => (
+                            <p key={i}>{fn}</p>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -891,6 +1110,7 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
                               className="text-[11px] uppercase tracking-wider font-semibold mb-4"
                               style={{ color: paperStyle.mutedHex }}
                             >
+                              {rightData?.partTitle ? `${rightData.partTitle} · ` : ''}
                               {rightData?.chapterTitle}
                             </div>
                             <div
@@ -907,6 +1127,16 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
                                 </p>
                               ))}
                             </div>
+                            {rightData && rightData.footnotes.length > 0 && (
+                              <div className="mt-6 pt-3 border-t border-black/15 space-y-1 text-xs opacity-80">
+                                <p className="font-semibold uppercase tracking-wider text-[10px]">
+                                  Chú thích
+                                </p>
+                                {rightData.footnotes.map((fn, i) => (
+                                  <p key={i}>{fn}</p>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         )}
                         <div
@@ -1002,9 +1232,21 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
         )}
       </main>
 
-      {/* Bottom Scrubber & Reading Progress Bar */}
-      {coverOpened && !loadingContent && !loadError && (
-        <footer className="h-14 px-4 md:px-8 border-t border-black/10 dark:border-white/10 flex items-center gap-4 shrink-0">
+      {/* Bottom Scrubber, Chapter Quick Switch & Reading Progress Bar */}
+      {!focusMode && coverOpened && !loadingContent && !loadError && (
+        <footer className="h-14 px-3 md:px-8 border-t border-black/10 dark:border-white/10 flex items-center gap-2 sm:gap-4 shrink-0">
+          {book.format !== 'pdf' && resolvedChapters.length > 1 && (
+            <button
+              type="button"
+              disabled={activeChapterIdx <= 0}
+              onClick={() => jumpToChapterOffset(-1)}
+              className="hidden sm:inline-block text-xs font-medium opacity-80 hover:opacity-100 disabled:opacity-30 whitespace-nowrap"
+              title="Về đầu chương trước"
+            >
+              Ch. trước
+            </button>
+          )}
+
           <button
             type="button"
             disabled={!canGoPrev}
@@ -1038,6 +1280,18 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
           >
             Trang sau →
           </button>
+
+          {book.format !== 'pdf' && resolvedChapters.length > 1 && (
+            <button
+              type="button"
+              disabled={activeChapterIdx >= resolvedChapters.length - 1}
+              onClick={() => jumpToChapterOffset(1)}
+              className="hidden sm:inline-block text-xs font-medium opacity-80 hover:opacity-100 disabled:opacity-30 whitespace-nowrap"
+              title="Sang chương tiếp theo"
+            >
+              Ch. sau
+            </button>
+          )}
         </footer>
       )}
 
@@ -1063,13 +1317,13 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
         </div>
       )}
 
-      {/* Slide-over Sidebar Drawer: TOC / Bookmarks / Settings */}
+      {/* Slide-over Sidebar Drawer: TOC + In-Book Search / Bookmarks / Settings */}
       {drawer !== 'none' && (
         <div className="fixed inset-y-0 right-0 z-50 w-full max-w-sm bg-[var(--savie-surface)] text-slate-900 dark:text-white border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col">
           <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
             <h2 className="font-savie-serif text-base font-semibold">
               {drawer === 'toc'
-                ? 'Mục lục & Chuyển trang'
+                ? 'Mục lục & Tìm trong sách'
                 : drawer === 'bookmarks'
                   ? 'Dấu trang & Tô sáng'
                   : 'Tùy chỉnh không gian đọc SAVIE'}
@@ -1116,28 +1370,98 @@ export const SavieReader3D: React.FC<SavieReader3DProps> = ({
                     </div>
                   </div>
                 ) : (
-                  <div className="space-y-1.5">
-                    {resolvedChapters.map((ch, idx) => {
-                      const firstPageIdx = textPages.findIndex((tp) => tp.chapterIdx === idx);
-                      const targetPage = firstPageIdx >= 0 ? firstPageIdx + 1 : 1;
-                      return (
-                        <button
-                          key={`${ch.title}-${idx}`}
-                          type="button"
-                          onClick={() => {
-                            setCurrentPage(targetPage);
-                            setCoverOpened(true);
-                            setDrawer('none');
-                          }}
-                          className="w-full text-left px-3.5 py-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:border-blue-600 flex items-center justify-between gap-2"
-                        >
-                          <span className="font-medium text-xs truncate">{ch.title}</span>
-                          <span className="text-[11px] text-slate-500 shrink-0">
-                            Tr. {targetPage}
-                          </span>
-                        </button>
-                      );
-                    })}
+                  <div className="space-y-4">
+                    {/* In-Book Text Search */}
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                      <input
+                        type="search"
+                        value={inBookQuery}
+                        onChange={(e) => setInBookQuery(e.target.value)}
+                        placeholder="Tìm từ khóa trong nội dung sách…"
+                        aria-label="Tìm kiếm trong nội dung sách"
+                        className="w-full h-9 pl-9 pr-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs"
+                      />
+                    </div>
+
+                    {inBookQuery.trim().length >= 2 ? (
+                      <div className="space-y-2">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                          Kết quả tìm trong sách ({inBookSearchResults.length})
+                        </p>
+                        {inBookSearchResults.length === 0 ? (
+                          <p className="text-xs text-slate-500">
+                            Không tìm thấy đoạn văn chứa “{inBookQuery.trim()}”.
+                          </p>
+                        ) : (
+                          inBookSearchResults.map((hit, idx) => (
+                            <button
+                              key={`${hit.pageNumber}-${idx}`}
+                              type="button"
+                              onClick={() => {
+                                setCurrentPage(hit.pageNumber);
+                                setCoverOpened(true);
+                                setDrawer('none');
+                              }}
+                              className="w-full text-left p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-blue-600 space-y-1"
+                            >
+                              <div className="flex items-center justify-between text-[11px] text-blue-700 dark:text-blue-400 font-semibold">
+                                <span className="truncate">{hit.chapterTitle}</span>
+                                <span>Tr. {hit.pageNumber}</span>
+                              </div>
+                              <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">
+                                {hit.snippet}
+                              </p>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {resolvedChapters.map((ch, idx) => {
+                          const firstPageIdx = textPages.findIndex((tp) => tp.chapterIdx === idx);
+                          const targetPage = firstPageIdx >= 0 ? firstPageIdx + 1 : 1;
+                          const prevPart = idx > 0 ? resolvedChapters[idx - 1].partTitle : undefined;
+                          const showPartHeader = ch.partTitle && ch.partTitle !== prevPart;
+                          const isCurrent = idx === activeChapterIdx;
+
+                          return (
+                            <React.Fragment key={`${ch.title}-${idx}`}>
+                              {showPartHeader && (
+                                <p className="pt-2 pb-1 text-[11px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400">
+                                  {ch.partTitle}
+                                </p>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCurrentPage(targetPage);
+                                  setCoverOpened(true);
+                                  setDrawer('none');
+                                }}
+                                className={`w-full text-left px-3.5 py-2.5 rounded-xl border flex flex-col gap-1 transition-colors ${
+                                  isCurrent
+                                    ? 'border-blue-700 bg-blue-50/70 dark:bg-blue-950/40'
+                                    : 'border-slate-200/80 dark:border-slate-800 hover:border-blue-600'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-xs truncate">{ch.title}</span>
+                                  <span className="text-[11px] text-slate-500 shrink-0">
+                                    Tr. {targetPage}
+                                  </span>
+                                </div>
+                                {ch.subsections && ch.subsections.length > 0 && (
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    {ch.subsections.map((s) => s.title).join(' · ')}
+                                  </p>
+                                )}
+                              </button>
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </>

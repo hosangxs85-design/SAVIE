@@ -5,7 +5,7 @@ import { useToast } from '../../context/ToastContext';
 import { parseEpubBuffer } from '../../engines/epubEngine';
 import { inspectPdfBuffer } from '../../engines/pdfEngine';
 import { formatFileSize } from '../../lib/vietnamese';
-import { uploadPersonalBook } from '../../services/personalBookService';
+import { uploadPersonalBook, validateBookBinaryHeader } from '../../services/personalBookService';
 import type { SavieBook, SavieChapter } from '../../types/savie';
 
 interface PersonalBookUploadModalProps {
@@ -88,6 +88,11 @@ export const PersonalBookUploadModal: React.FC<PersonalBookUploadModalProps> = (
 
     try {
       const ab = await picked.arrayBuffer();
+      if (!validateBookBinaryHeader(ab, detectedFormat)) {
+        throw new Error(
+          `Tệp "${picked.name}" không có chữ ký nhị phân ${detectedFormat.toUpperCase()} hợp lệ.`
+        );
+      }
       setBuffer(ab);
 
       const fallbackTitle = picked.name.replace(/\.(pdf|epub)$/i, '');

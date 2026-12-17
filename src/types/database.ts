@@ -6,12 +6,20 @@ export type Json =
   | { [key: string]: Json | undefined }
   | Json[];
 
+export type VerificationStatusRow =
+  | 'verified'
+  | 'partially_verified'
+  | 'pending'
+  | 'unverified'
+  | 'restricted';
+
 export interface Database {
   public: {
     Tables: {
       profiles: {
         Row: {
           id: string;
+          username: string;
           email: string;
           display_name: string;
           avatar_url: string | null;
@@ -21,12 +29,14 @@ export interface Database {
         };
         Insert: {
           id: string;
+          username: string;
           email?: string;
           display_name?: string;
           avatar_url?: string | null;
           role?: 'reader' | 'curator' | 'admin';
         };
         Update: {
+          username?: string;
           email?: string;
           display_name?: string;
           avatar_url?: string | null;
@@ -46,6 +56,8 @@ export interface Database {
           page_flip_animation: boolean;
           reduce_motion: boolean;
           effects_quality: 'lite' | 'standard' | 'high';
+          enhanced_display_enabled: boolean;
+          display_mode: '2d' | 'shelf3d' | 'showcase3d';
           updated_at: string;
         };
         Insert: {
@@ -60,6 +72,8 @@ export interface Database {
           page_flip_animation?: boolean;
           reduce_motion?: boolean;
           effects_quality?: 'lite' | 'standard' | 'high';
+          enhanced_display_enabled?: boolean;
+          display_mode?: '2d' | 'shelf3d' | 'showcase3d';
         };
         Update: {
           theme_mode?: 'light' | 'paper' | 'dark';
@@ -72,7 +86,116 @@ export interface Database {
           page_flip_animation?: boolean;
           reduce_motion?: boolean;
           effects_quality?: 'lite' | 'standard' | 'high';
+          enhanced_display_enabled?: boolean;
+          display_mode?: '2d' | 'shelf3d' | 'showcase3d';
         };
+        Relationships: [];
+      };
+      works: {
+        Row: {
+          id: string;
+          slug: string;
+          title: string;
+          original_title: string;
+          authors: string[];
+          genre: string;
+          original_language: string;
+          composition_year: string;
+          description: string;
+          summary: string;
+          topics: string[];
+          keywords: string[];
+          open_library_work_key: string | null;
+          default_edition_id: string | null;
+          metadata_status: VerificationStatusRow;
+          cover_status: VerificationStatusRow;
+          edition_status: VerificationStatusRow;
+          toc_status: VerificationStatusRow;
+          content_status: VerificationStatusRow;
+          copyright_status: VerificationStatusRow;
+          verification_sources: Json;
+          last_verified_at: string | null;
+          is_published: boolean;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: Partial<Database['public']['Tables']['works']['Row']> & {
+          slug: string;
+          title: string;
+        };
+        Update: Partial<Database['public']['Tables']['works']['Row']>;
+        Relationships: [];
+      };
+      editions: {
+        Row: {
+          id: string;
+          work_id: string;
+          edition_label: string;
+          isbn_10: string;
+          isbn_13: string;
+          publisher: string;
+          published_year: string;
+          language: string;
+          page_count: number | null;
+          dimensions: string;
+          front_cover_url: string | null;
+          spine_url: string | null;
+          back_cover_url: string | null;
+          cover_source_url: string | null;
+          cover_provider: string;
+          data_provider: string;
+          data_source_url: string | null;
+          cover_verified: boolean;
+          verification_status: VerificationStatusRow;
+          has_emboss_or_foil: boolean;
+          content_format: 'chapters' | 'epub' | 'pdf' | 'html' | 'info_only';
+          legal_source_url: string | null;
+          gutenberg_id: number | null;
+          can_read: boolean;
+          can_download: boolean;
+          copyright_info: string;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: Partial<Database['public']['Tables']['editions']['Row']> & {
+          work_id: string;
+        };
+        Update: Partial<Database['public']['Tables']['editions']['Row']>;
+        Relationships: [];
+      };
+      book_chapters: {
+        Row: {
+          id: string;
+          work_id: string;
+          edition_id: string;
+          chapter_order: number;
+          part_title: string;
+          title: string;
+          subsections: Json;
+          content: string[];
+          html: string | null;
+          footnotes: Json;
+          page_start: number | null;
+          page_end: number | null;
+          source_type:
+            | 'gutenberg'
+            | 'licensed_epub'
+            | 'licensed_html'
+            | 'licensed_pdf'
+            | 'publisher_feed'
+            | 'public_domain';
+          source_url: string | null;
+          is_verified: boolean;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: Partial<Database['public']['Tables']['book_chapters']['Row']> & {
+          work_id: string;
+          edition_id: string;
+          chapter_order: number;
+          title: string;
+        };
+        Update: Partial<Database['public']['Tables']['book_chapters']['Row']>;
         Relationships: [];
       };
       books: {
@@ -96,7 +219,12 @@ export interface Database {
           front_cover_url: string | null;
           spine_url: string | null;
           back_cover_url: string | null;
-          cover_source: 'published' | 'curated_illustration' | 'user_uploaded' | 'generated_auxiliary';
+          cover_source:
+            | 'published'
+            | 'curated_illustration'
+            | 'user_uploaded'
+            | 'generated_auxiliary'
+            | 'unverified_placeholder';
           copyright_info: string;
           content_format: 'chapters' | 'epub' | 'pdf';
           content_json: Json;
@@ -104,6 +232,25 @@ export interface Database {
           can_read: boolean;
           can_download: boolean;
           is_published: boolean;
+          topics: string[] | null;
+          keywords: string[] | null;
+          publish_status: string | null;
+          work_id: string | null;
+          edition_id: string | null;
+          isbn_10: string | null;
+          isbn_13: string | null;
+          dimensions: string | null;
+          cover_source_url: string | null;
+          cover_provider: string | null;
+          data_source_url: string | null;
+          metadata_status: VerificationStatusRow | null;
+          cover_status: VerificationStatusRow | null;
+          edition_status: VerificationStatusRow | null;
+          toc_status: VerificationStatusRow | null;
+          content_status: VerificationStatusRow | null;
+          copyright_status: VerificationStatusRow | null;
+          verification_sources: Json | null;
+          last_verified_at: string | null;
           created_at: string;
           updated_at: string;
         };
@@ -138,7 +285,7 @@ export interface Database {
           cover_storage_path: string | null;
           spine_storage_path: string | null;
           back_storage_path: string | null;
-          cover_source: 'user_uploaded' | 'generated_auxiliary';
+          cover_source: 'user_uploaded' | 'unverified_placeholder';
           copyright_info: string;
           visibility: 'private';
           share_enabled: boolean;
@@ -169,7 +316,7 @@ export interface Database {
           cover_storage_path?: string | null;
           spine_storage_path?: string | null;
           back_storage_path?: string | null;
-          cover_source?: 'user_uploaded' | 'generated_auxiliary';
+          cover_source?: 'user_uploaded' | 'unverified_placeholder';
           copyright_info?: string;
           visibility?: 'private';
           share_enabled?: boolean;
@@ -189,6 +336,7 @@ export interface Database {
           book_id: string | null;
           personal_book_id: string | null;
           status: 'none' | 'want' | 'reading' | 'done';
+          is_favorite: boolean;
           rating: number;
           current_page: number;
           total_pages: number;
@@ -205,6 +353,7 @@ export interface Database {
           book_id?: string | null;
           personal_book_id?: string | null;
           status?: 'none' | 'want' | 'reading' | 'done';
+          is_favorite?: boolean;
           rating?: number;
           current_page?: number;
           total_pages?: number;
@@ -261,7 +410,12 @@ export interface Database {
       };
     };
     Views: Record<string, never>;
-    Functions: Record<string, never>;
+    Functions: {
+      is_username_available: {
+        Args: { candidate: string };
+        Returns: boolean;
+      };
+    };
     Enums: Record<string, never>;
   };
 }

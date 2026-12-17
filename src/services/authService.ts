@@ -42,9 +42,26 @@ export async function signUpWithEmail(params: {
   email: string;
   password: string;
   displayName: string;
+  username?: string;
 }) {
   const client = requireSupabase();
   const redirectTo = typeof window !== 'undefined' ? window.location.origin : undefined;
+
+  let cleanUsername: string | undefined;
+  if (params.username && params.username.trim()) {
+    const { validateUsername } = await import('../lib/identity');
+    const check = validateUsername(params.username);
+    if (!check.valid) {
+      throw new Error(check.error || 'Username không hợp lệ.');
+    }
+    const { data: available } = await client.rpc('is_username_available', {
+      candidate: check.normalized,
+    });
+    if (available === false) {
+      throw new Error(`Tên người dùng @${check.normalized} đã có người sử dụng.`);
+    }
+    cleanUsername = check.normalized;
+  }
 
   const { data, error } = await client.auth.signUp({
     email: params.email.trim(),
@@ -53,6 +70,7 @@ export async function signUpWithEmail(params: {
       emailRedirectTo: redirectTo,
       data: {
         full_name: params.displayName.trim(),
+        ...(cleanUsername ? { username: cleanUsername } : {}),
       },
     },
   });
